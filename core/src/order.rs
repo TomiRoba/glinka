@@ -36,7 +36,10 @@ pub struct Score {
 
 impl Score {
     pub fn stars(&self) -> u32 {
-        match self.total { t if t >= 0.88 => 5, t if t >= 0.76 => 4, t if t >= 0.62 => 3, t if t >= 0.45 => 2, _ => 1 }
+        let n = match self.total { t if t >= 0.88 => 5, t if t >= 0.76 => 4, t if t >= 0.62 => 3, t if t >= 0.45 => 2, _ => 1 };
+        // A masterpiece lacks nothing the customer asked for.
+        let least = self.shape.min(self.parts).min(self.color).min(self.pattern);
+        if least < 0.5 { n.min(4) } else { n }
     }
 }
 
@@ -82,26 +85,84 @@ pub fn shape_match(a: &Vase, b: &Vase) -> f32 {
     s.min(1.0)
 }
 
-pub fn judge(made: &Vase, want: &Vase) -> Score {
-    let shape = shape_match(made, want);
-    let hue = |a: Option<Hue>, b: Option<Hue>| match (a, b) {
+/// One thing a customer asks for besides the shape and the plain colours.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Need { /// Which of handles, band, foot and rim, and its kind.
+    Part(usize, u8), Carve(u8), Band(u8), Tattoo(u8) }
+
+/// From here on a wish counts as fulfilled.
+pub const DONE: f32 = 0.82;
+
+fn hue(a: Option<Hue>, b: Option<Hue>) -> f32 {
+    match (a, b) {
         (Some(a), Some(b)) => (1.0 - (a.distance(b) - 0.03).max(0.0) * 2.4).clamp(0.0, 1.0),
         (None, None) => 1.0,
         _ => 0.0,
-    };
-    let (mut parts, mut wishes) = (0.0, 0.0);
-    for k in 0..4 {
+    }
+}
+
+/// Added parts and reliefs, how well each wish is met, 0 to 1.
+pub fn part_needs(made: &Vase, want: &Vase) -> Vec<(Need, f32)> {
+    let parts = (0..4).filter(|k| want.parts[*k] != 0).map(|k| {
         let (a, b) = (made.parts[k], want.parts[k]);
-        if a != 0 || b != 0 {
-            wishes += 1.0;
-            parts += if a == b { if k == 1 { 1.0 - (made.band_at - want.band_at).abs().min(0.5) } else { 1.0 } } else if a != 0 && b != 0 { 0.4 } else { 0.0 };
+        (Need::Part(k, b), if a == b { if k == 1 { 1.0 - ((made.band_at - want.band_at).abs() - 0.04).clamp(0.0, 0.5) } else { 1.0 } } else if a != 0 { 0.4 } else { 0.0 })
+    });
+    let carves = want.carve.iter().map(|c| (Need::Carve(c.kind), made.carve.iter().map(|m| {
+        (if m.kind == c.kind { 0.55 } else { 0.2 }) + 0.25 * (1.0 - ((m.at - c.at).abs() - 0.04).max(0.0) * 3.5).max(0.0) + 0.1 * (1.0 - ((m.width - c.width).abs() - 0.04).max(0.0) * 4.0).max(0.0) + if m.depth * c.depth > 0.0 { 0.1 } else { 0.0 }
+    }).fold(0.0, f32::max)));
+    parts.chain(carves).collect()
+}
+
+/// How well one pattern or tattoo stands for a wished one.
+fn alike(l: &Layer, m: &Layer) -> f32 {
+    // Kind, place, size and number.
+    let (same, off, size, more) = match (l, m) {
+        (Layer::Band { pattern: p, at, width, count, .. }, Layer::Band { pattern: q, at: t, width: w, count: c, .. }) => (p == q, (at - t).abs(), (width - w).abs(), (*count as f32 - *c as f32).abs() / 24.0),
+        // Where around the vase it is does not matter, it can be turned.
+        (Layer::Tattoo { kind: p, at, size, times, .. }, Layer::Tattoo { kind: q, at: t, size: w, times: c, .. }) => (p == q, (at[1] - t[1]).abs(), (size - w).abs() * 0.5, (*times as f32 - *c as f32).abs() / 4.0),
+        _ => return 0.0,
+    };
+    let place = (1.0 - (off - 0.03).max(0.0) * 3.5).max(0.0);
+    let size = (1.0 - (size - 0.02).max(0.0) * 5.0).max(0.0) * (1.0 - more.min(1.0));
+    let rest = 0.25 * hue(Some(l.hue()), Some(m.hue())) + 0.25 * place + 0.1 * size;
+    if same { 0.4 + rest } else { rest * 0.6 }
+}
+
+/// Patterns and tattoos, how well each wish is met, and how many nobody asked for.
+/// Of all ways to pair them the best one counts, or a pattern in its right place
+/// could be taken for another wish and cost points.
+pub fn pattern_needs(made: &Coat, want: &Coat) -> (Vec<(Need, f32)>, usize) {
+    let is = |l: &&Layer| matches!(l, Layer::Band { .. } | Layer::Tattoo { .. });
+    let wish: Vec<&Layer> = want.layers.iter().filter(is).take(8).collect();
+    let mine: Vec<&Layer> = made.layers.iter().filter(is).collect();
+    let n = wish.len();
+    // For every set of wishes already served: the points, and what each got.
+    let mut best: Vec<Option<(f32, [f32; 8])>> = vec![None; 1 << n];
+    best[0] = Some((0.0, [0.0; 8]));
+    for m in &mine {
+        let like: Vec<f32> = wish.iter().map(|l| alike(l, m)).collect();
+        for set in (0..1usize << n).rev() {
+            let Some((sum, got)) = best[set] else { continue };
+            for (k, s) in like.iter().enumerate().filter(|(k, _)| set >> k & 1 == 0) {
+                let to = set | 1 << k;
+                if best[to].is_none_or(|b| sum + s > b.0) {
+                    let mut got = got;
+                    got[k] = *s;
+                    best[to] = Some((sum + s, got));
+                }
+            }
         }
     }
-    for c in &want.carve {
-        wishes += 1.0;
-        parts += made.carve.iter().map(|m| (if m.kind == c.kind { 0.55 } else { 0.2 }) + 0.25 * (1.0 - ((m.at - c.at).abs() - 0.04).max(0.0) * 3.5).max(0.0) + 0.1 * (1.0 - ((m.width - c.width).abs() - 0.04).max(0.0) * 4.0).max(0.0) + if m.depth * c.depth > 0.0 { 0.1 } else { 0.0 }).fold(0.0, f32::max);
-    }
-    let parts = if wishes == 0.0 { 1.0 } else { parts / wishes };
+    let got = best.iter().flatten().max_by(|a, b| a.0.total_cmp(&b.0)).map_or([0.0; 8], |b| b.1);
+    let name = |l: &Layer| match l { Layer::Tattoo { kind, .. } => Need::Tattoo(*kind), Layer::Band { pattern, .. } => Need::Band(*pattern), _ => Need::Band(0) };
+    (wish.iter().zip(got).map(|(l, s)| (name(l), s)).collect(), mine.len().saturating_sub(n))
+}
+
+pub fn judge(made: &Vase, want: &Vase) -> Score {
+    let shape = shape_match(made, want);
+    let mean = |n: &[(Need, f32)], more: usize| if n.is_empty() && more == 0 { 1.0 } else { n.iter().map(|n| n.1).sum::<f32>() / (n.len() + more) as f32 };
+    // Handles and the like which nobody wanted count as a wish not met.
+    let parts = mean(&part_needs(made, want), (0..4).filter(|k| made.parts[*k] != 0 && want.parts[*k] == 0).count());
     let (a, b) = (&made.coat, &want.coat);
     // Compares the plain colours from the foot to the rim.
     let same = (0..24).map(|i| {
@@ -110,30 +171,8 @@ pub fn judge(made: &Vase, want: &Vase) -> Score {
     }).sum::<f32>() / 24.0;
     let mut color = same * 0.7 + if a.finish == b.finish { 0.15 } else { 0.0 };
     color += 0.15 * if want.parts.iter().any(|p| *p > 0) { hue(a.accent.or(a.base), b.accent.or(b.base)) } else { 1.0 };
-    // Each wished pattern looks for its best match.
-    let mut free: Vec<&Layer> = a.layers.iter().filter(|l| matches!(l, Layer::Band { .. } | Layer::Tattoo { .. })).collect();
-    let (mut pattern, mut n) = (0.0, 0.0);
-    for l in &b.layers {
-        if !matches!(l, Layer::Band { .. } | Layer::Tattoo { .. }) { continue }
-        n += 1.0;
-        let like = |m: &Layer| {
-            // Kind, place, size and number.
-            let (same, off, size, more) = match (l, m) {
-                (Layer::Band { pattern: p, at, width, count, .. }, Layer::Band { pattern: q, at: t, width: w, count: c, .. }) => (p == q, (at - t).abs(), (width - w).abs(), (*count as f32 - *c as f32).abs() / 24.0),
-                // Where around the vase it is does not matter, it can be turned.
-                (Layer::Tattoo { kind: p, at, size, times, .. }, Layer::Tattoo { kind: q, at: t, size: w, times: c, .. }) => (p == q, (at[1] - t[1]).abs(), (size - w).abs() * 0.5, (*times as f32 - *c as f32).abs() / 4.0),
-                _ => return 0.0,
-            };
-            let place = (1.0 - (off - 0.03).max(0.0) * 3.5).max(0.0);
-            let size = (1.0 - (size - 0.02).max(0.0) * 5.0).max(0.0) * (1.0 - more.min(1.0));
-            (if same { 0.4 } else { 0.0 }) + 0.25 * hue(Some(l.hue()), Some(m.hue())) + 0.25 * place + 0.1 * size
-        };
-        if let Some((k, s)) = free.iter().enumerate().map(|(k, m)| (k, like(m))).max_by(|a, b| a.1.total_cmp(&b.1)) {
-            pattern += s;
-            free.remove(k);
-        }
-    }
-    let pattern = if n == 0.0 { 1.0 } else { (pattern / n - free.len() as f32 * 0.08).max(0.0) };
+    let (needs, more) = pattern_needs(a, b);
+    let pattern = if needs.is_empty() { 1.0 } else { (mean(&needs, 0) - more as f32 * 0.08).max(0.0) };
     let total = kind(shape * 0.40 + parts * 0.15 + color * 0.25 + pattern * 0.20);
     Score { shape: kind(shape), parts: kind(parts), color: kind(color), pattern: kind(pattern), total }
 }
@@ -226,6 +265,36 @@ mod tests {
             assert_eq!(judge(&o.vase, &o.vase).stars(), 5);
             assert!(judge(&Vase::lump(), &o.vase).stars() <= 3);
         }
+    }
+
+    /// A customer wants stripes on the stem and dots on the belly. Dots alone are worth
+    /// the more the closer they are to their own place, not to that of the stripes.
+    #[test]
+    fn a_pattern_in_its_place_is_worth_the_most() {
+        let band = |pattern, at| Layer::Band { pattern, hue: Hue::new(1), at, width: 0.1, count: 12 };
+        let mut want = Vase::lump();
+        for layers in [vec![band(1, 0.42), band(2, 0.62)], vec![band(2, 0.62), band(1, 0.42)]] {
+            want.coat.layers = layers;
+            let score = |l: Vec<Layer>| { let mut v = want.clone(); v.coat.layers = l; judge(&v, &want) };
+            let mut last = 1.0;
+            for i in 0..20 {
+                let s = score(vec![band(2, 0.62 - 0.01 * i as f32)]).total;
+                assert!(s <= last, "{i} {s} {last}");
+                last = s;
+            }
+            assert!(score(vec![band(2, 0.62)]).total > score(vec![band(2, 0.42)]).total + 0.01);
+            assert_eq!(score(vec![band(1, 0.42), band(2, 0.62)]).pattern, 1.0);
+            assert!(pattern_needs(&{ let mut c = want.coat.clone(); c.layers = vec![band(2, 0.62)]; c }, &want.coat).0.iter().all(|n| (n.1 > DONE) == (n.0 == Need::Band(2))));
+        }
+    }
+
+    #[test]
+    fn a_masterpiece_lacks_nothing() {
+        let mut want = Vase::lump();
+        want.carve.push(crate::paint::Carve { kind: 2, at: 0.3, width: 0.3, count: 16, depth: 0.7 });
+        assert_eq!(judge(&want, &want).stars(), 5);
+        let s = judge(&Vase::lump(), &want);
+        assert!(s.parts == 0.0 && s.stars() == 4);
     }
 
     #[test]

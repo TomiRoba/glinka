@@ -147,7 +147,7 @@ impl World<'_> {
             let c = n.dot(d);
             if c > 0.0 && self.lit(p, d) { sum += self.sun.1 * c * self.leaves(p); }
         }
-        if l != Light::Day {
+        {
             // One of the lamps, more likely a near one.
             let mut total = 0.0;
             let mut pick = None;
@@ -237,6 +237,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (dir, samples) = (args.first().map_or("build/light", |s| s), args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(64));
     std::fs::create_dir_all(dir).unwrap();
+    if args.iter().any(|a| a == "guests") { return faces::paint_guests(dir, samples.clamp(1, 5)) }
     if args.iter().any(|a| a == "faces") { return faces::paint(dir, samples.clamp(1, 5), None) }
     if args.iter().any(|a| a == "scape") {
         for (night, name) in [(false, "day"), (true, "night")] {
@@ -269,8 +270,9 @@ fn main() {
         let (color, mask) = scape.crop(cw, ch);
         save(&format!("{dir}/{time}_view.png"), cw, ch, &color);
         save(&format!("{dir}/{time}_mask.png"), cw, ch, &mask.iter().map(|c| *c * *c * RANGE).collect::<Vec<_>>());
-    for (place, name) in [(Place::Meadow, "meadow"), (Place::Workshop, "workshop")] {
-        if !only(name, if name == "meadow" { "workshop" } else { "meadow" }) { continue }
+    for (place, name) in [(Place::Meadow, "meadow"), (Place::Workshop, "workshop"), (Place::Hall, "hall")] {
+        let asked = |s: &str| args.iter().skip(2).any(|x| x == s);
+        if asked("none") || !asked(name) && ["meadow", "workshop", "hall"].into_iter().any(asked) { continue }
         let start = std::time::Instant::now();
         let w = World::new(place, light == Light::Night, &scape);
         let name = format!("{name}_{time}");

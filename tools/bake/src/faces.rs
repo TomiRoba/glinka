@@ -6,6 +6,10 @@ use glinka_core::glam::{vec3, Mat3, Vec3};
 pub const CELL: usize = 256;
 pub const PEOPLE: usize = 10;
 
+/// Colours which stand for the first and the second cloth.
+const DYE: u32 = 0xE4E3E2;
+const DYE2: u32 = 0xE2E3E4;
+
 #[derive(Clone, Copy)]
 enum Form {
     Ball(Vec3),
@@ -17,7 +21,8 @@ enum Form {
 }
 
 #[derive(Clone, Copy)]
-struct Part { form: Form, at: Vec3, turn: Mat3, c: Vec3, k: f32, gloss: f32, skin: bool, reach: f32 }
+struct Part { form: Form, at: Vec3, turn: Mat3, c: Vec3, k: f32, gloss: f32, skin: bool, reach: f32, /// Cloth which the game dyes: 1 or 2.
+    dye: u8 }
 
 fn hex(c: u32) -> Vec3 {
     vec3((c >> 16 & 255) as f32, (c >> 8 & 255) as f32, (c & 255) as f32).map(|v| (v / 255.0).powf(2.2))
@@ -59,7 +64,10 @@ impl Part {
     }
 }
 
-struct Bust { parts: Vec<Part>, seed: f32 }
+struct Bust { parts: Vec<Part>, seed: f32, weave: Weave }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Weave { Plain, Stripes, Dots, Checks }
 
 /// The head; everything on the face finds its place on it.
 const HEAD: Vec3 = vec3(0.0, 0.12, 0.0);
@@ -67,7 +75,7 @@ const HEAD: Vec3 = vec3(0.0, 0.12, 0.0);
 impl Bust {
     fn add(&mut self, form: Form, at: Vec3, c: u32) -> &mut Part {
         let reach = match form { Form::Ball(r) | Form::Shell(r, ..) => r.max_element(), Form::Bone(b, r, s) => b.length() + r.max(s), Form::Ring(a, r) => a + r };
-        self.parts.push(Part { form, at, turn: Mat3::IDENTITY, c: hex(c), k: 0.025, gloss: 0.10, skin: false, reach });
+        self.parts.push(Part { form, at, turn: Mat3::IDENTITY, c: hex(c), k: 0.025, gloss: 0.10, skin: false, reach, dye: match c { DYE => 1, DYE2 => 2, _ => 0 } });
         self.parts.last_mut().unwrap()
     }
     fn bone(&mut self, a: Vec3, b: Vec3, r0: f32, r1: f32, c: u32) -> &mut Part { self.add(Form::Bone(b - a, r0, r1), a, c) }
@@ -76,15 +84,16 @@ impl Bust {
     /// A line through some points.
     fn string(&mut self, p: &[Vec3], r: f32, c: u32) { for w in p.windows(2) { self.bone(w[0], w[1], r, r, c).k = 0.004; } }
 
-    /// Distance, colour, gloss.
-    fn look(&self, p: Vec3) -> (f32, Vec3, f32) {
-        let (mut d, mut near, mut c, mut g) = (9.0f32, 9.0f32, Vec3::ZERO, 0.0);
+    /// Distance, colour, gloss, dye.
+    fn look(&self, p: Vec3) -> (f32, Vec3, f32, u8) {
+        let (mut d, mut near, mut c, mut g, mut dye) = (9.0f32, 9.0f32, Vec3::ZERO, 0.0, 0);
         for q in &self.parts {
             if (p - q.at).length() - q.reach > d + 0.1 { continue }
             let e = q.far(p);
             if e < near {
                 near = e;
                 g = q.gloss;
+                dye = q.dye;
                 c = q.c;
                 if q.skin {
                     // Warm cheeks and a warm nose.
@@ -95,7 +104,7 @@ impl Bust {
             let h = (0.5 + 0.5 * (d - e) / q.k).clamp(0.0, 1.0);
             d = d + (e - d) * h - q.k * h * (1.0 - h);
         }
-        (d, c, g)
+        (d, c, g, dye)
     }
     fn dist(&self, p: Vec3) -> f32 {
         let d = self.look(p).0;
@@ -103,7 +112,7 @@ impl Bust {
         if d < 0.08 { d + 0.010 * noise(p * 3.3 + Vec3::splat(self.seed)) + 0.0035 * noise(p * vec3(11.0, 17.0, 11.0) + Vec3::splat(self.seed * 2.0)) } else { d }
     }
 
-    fn light(&self, o: Vec3) -> Option<Vec3> {
+    fn light(&self, o: Vec3) -> Option<(Vec3, u8)> {
         let dir = vec3(0.0, 0.0, -1.0);
         let mut t = 0.0;
         for _ in 0..110 {
@@ -113,7 +122,17 @@ impl Bust {
                 let e = 0.004;
                 let g = |v: Vec3| self.dist(p + v * e) - self.dist(p - v * e);
                 let n = vec3(g(Vec3::X), g(Vec3::Y), g(Vec3::Z)).normalize_or(Vec3::Z);
-                let (_, c, gloss) = self.look(p);
+                let (_, c, gloss, mut dye) = self.look(p);
+                if dye == 1 {
+                    let a = p.x.atan2(p.z + 0.35);
+                    let on = match self.weave {
+                        Weave::Plain => false,
+                        Weave::Stripes => (p.y * 4.6).rem_euclid(1.0) < 0.42,
+                        Weave::Dots => { let (u, v) = (a * 3.6, p.y * 4.4); let u = u + 0.5 * v.floor().rem_euclid(2.0); let (u, v) = (u.rem_euclid(1.0) - 0.5, v.rem_euclid(1.0) - 0.5); u * u + v * v < 0.055 }
+                        Weave::Checks => ((a * 4.0).rem_euclid(1.0) < 0.5) != ((p.y * 4.0).rem_euclid(1.0) < 0.5),
+                    };
+                    if on { dye = 2; }
+                }
                 let key = vec3(-0.50, 0.72, 0.62).normalize();
                 let mut shade = 1.0f32;
                 let mut s = 0.03;
@@ -130,7 +149,7 @@ impl Bust {
                 let half = (key + Vec3::Z).normalize();
                 let sharp = if gloss > 0.5 { 90.0 } else { 16.0 };
                 let shine = n.dot(half).max(0.0).powf(sharp) * gloss * (0.3 + 0.7 * shade);
-                return Some(c * (warm + sky + floor + rim) + Vec3::splat(shine));
+                return Some((c * (warm + sky + floor + rim) + Vec3::splat(shine), dye));
             }
             t += d * 0.72;
             if t > 5.0 { break }
@@ -145,20 +164,22 @@ enum Mood { Calm, Blink, Happy, Arm }
 
 struct Who { skin: u32, hair: u32, cloth: u32, brow: f32, head: Vec3, eye: f32, lip: u32 }
 
-fn person(i: usize, mood: Mood) -> Bust {
-    let w = [
-        Who { skin: 0xEBC0A0, hair: 0xC9C5C2, cloth: 0x7D5A8A, brow: 0.030, head: vec3(0.61, 0.64, 0.58), eye: 0.062, lip: 0x9C4A48 },
-        Who { skin: 0xE0A080, hair: 0xE9E4DA, cloth: 0x2F4664, brow: 0.050, head: vec3(0.62, 0.68, 0.58), eye: 0.058, lip: 0x8A3F38 },
-        Who { skin: 0xF0C4A2, hair: 0xB0602C, cloth: 0xE0AE3C, brow: 0.024, head: vec3(0.64, 0.60, 0.58), eye: 0.082, lip: 0xA84C48 },
-        Who { skin: 0xD8A078, hair: 0x3A2A22, cloth: 0xEFEBE2, brow: 0.046, head: vec3(0.66, 0.66, 0.60), eye: 0.060, lip: 0x8A4038 },
-        Who { skin: 0xE8BE94, hair: 0x2A2628, cloth: 0x4C705A, brow: 0.030, head: vec3(0.57, 0.68, 0.56), eye: 0.060, lip: 0x96504A },
-        Who { skin: 0x8A5638, hair: 0x241C1A, cloth: 0xB6503C, brow: 0.040, head: vec3(0.59, 0.68, 0.57), eye: 0.064, lip: 0x5E2A26 },
-        Who { skin: 0xC98A60, hair: 0x2C1E1C, cloth: 0xA03C5E, brow: 0.026, head: vec3(0.55, 0.66, 0.55), eye: 0.070, lip: 0xB03038 },
-        Who { skin: 0xF0CBA6, hair: 0x2E2624, cloth: 0x64864E, brow: 0.026, head: vec3(0.60, 0.62, 0.56), eye: 0.066, lip: 0xA85450 },
-        Who { skin: 0xEBB898, hair: 0xBC6530, cloth: 0x3C6C94, brow: 0.042, head: vec3(0.57, 0.70, 0.56), eye: 0.058, lip: 0x93473F },
-        Who { skin: 0x70422C, hair: 0x2A1C18, cloth: 0xC87832, brow: 0.032, head: vec3(0.63, 0.65, 0.58), eye: 0.068, lip: 0x8C2F34 },
-    ].into_iter().nth(i).unwrap();
-    let mut b = Bust { parts: Vec::new(), seed: i as f32 * 3.7 + 1.3 };
+struct Face { nose: f32, small: f32, brow: u32, lashes: bool, lips: bool, wide: f32 }
+
+/// The bare head, to find places on it.
+struct Skull(Bust);
+impl Skull {
+    /// A place on the face, `out` before the skin.
+    fn on(&self, x: f32, y: f32, out: f32) -> Vec3 {
+        let mut z = 1.0f32;
+        for _ in 0..40 { z -= self.0.look(vec3(x, y, z)).0 * 0.8; if z < 0.0 { break } }
+        vec3(x, y, z.max(0.0) + out)
+    }
+}
+
+/// Head, face and shoulders without hair; or only the arm.
+fn plain(w: &Who, f: &Face, mood: Mood, seed: f32) -> (Bust, Option<Skull>) {
+    let mut b = Bust { parts: Vec::new(), seed, weave: Weave::Plain };
     if mood == Mood::Arm {
         // The sleeve comes from below, the paddle is large enough for a number.
         b.bone(vec3(0.16, -1.9, 0.0), vec3(0.03, -0.92, 0.0), 0.25, 0.19, w.cloth);
@@ -172,20 +193,15 @@ fn person(i: usize, mood: Mood) -> Bust {
         b.bone(vec3(0.13, -0.52, 0.04), vec3(0.06, -0.33, 0.12), 0.05, 0.045, w.skin);
         b.egg(vec3(0.0, 0.72, 0.0), vec3(0.72, 0.72, 0.075), 0xB57A46);
         b.egg(vec3(0.0, 0.72, 0.045), vec3(0.60, 0.60, 0.055), 0xF5EBD8);
-        return b;
+        return (b, None);
     }
     let h = w.head;
     b.add(Form::Ball(h), HEAD, w.skin).skin = true;
     // Jaw and cheeks keep it from being an egg.
     b.egg(vec3(0.0, -0.17, 0.08), vec3(h.x * 0.82, 0.36, 0.46), w.skin).k = 0.16;
     b.parts.last_mut().unwrap().skin = true;
-    let skull = Bust { parts: b.parts.clone(), seed: 0.0 };
-    // A place on the face, `out` before the skin.
-    let on = |x: f32, y: f32, out: f32| {
-        let mut z = 1.0f32;
-        for _ in 0..40 { z -= skull.look(vec3(x, y, z)).0 * 0.8; if z < 0.0 { break } }
-        vec3(x, y, z.max(0.0) + out)
-    };
+    let skull = Skull(Bust { parts: b.parts.clone(), seed: 0.0, weave: Weave::Plain });
+    let on = |x: f32, y: f32, out: f32| skull.on(x, y, out);
     for s in [-1.0f32, 1.0] {
         let e = b.egg(vec3(h.x * 0.98 * s, 0.08, -0.02), vec3(0.075, 0.145, 0.10), w.skin);
         e.k = 0.05;
@@ -193,10 +209,10 @@ fn person(i: usize, mood: Mood) -> Bust {
     }
     b.bone(vec3(0.0, -0.40, -0.04), vec3(0.0, -0.95, -0.06), 0.27, 0.32, w.skin);
     // Shoulders.
-    let small = if i == 2 { 0.82 } else { 1.0 };
+    let small = f.small;
     b.egg(vec3(0.0, -1.56, -0.05), vec3(1.04 * small, 0.88, 0.54), w.cloth);
     b.add(Form::Ring(0.32, 0.080), vec3(0.0, -0.76, 0.0), w.cloth).turn = Mat3::from_rotation_x(1.35);
-    let nose = match i { 1 => 0.135, 2 => 0.080, 3 => 0.130, 6 | 7 => 0.082, _ => 0.105 };
+    let nose = f.nose;
     let q = b.egg(on(0.0, 0.00, 0.035), vec3(nose, nose * 0.9, nose * 0.95), w.skin);
     q.k = 0.05;
     q.c *= vec3(1.0, 0.80, 0.76);
@@ -214,9 +230,9 @@ fn person(i: usize, mood: Mood) -> Bust {
         }
         let up = if mood == Mood::Happy { 0.055 } else { 0.0 };
         let p: Vec<Vec3> = (0..=5).map(|k| { let t = k as f32 / 5.0; on(s * (0.125 + 0.21 * t), 0.335 + up + 0.055 * (t * 2.6).sin() - 0.03 * t, 0.018) }).collect();
-        b.string(&p, w.brow, if i == 9 || i == 5 { 0x1E1614 } else { w.hair });
+        b.string(&p, w.brow, f.brow);
         // Lashes.
-        if matches!(i, 6 | 9 | 0) && mood != Mood::Blink { b.string(&[on(x + s * w.eye * 0.7, 0.215, 0.02), on(x + s * (w.eye + 0.055), 0.262, 0.022)], 0.012, ink); }
+        if f.lashes && mood != Mood::Blink { b.string(&[on(x + s * w.eye * 0.7, 0.215, 0.02), on(x + s * (w.eye + 0.055), 0.262, 0.022)], 0.012, ink); }
     }
     // Mouth.
     if mood == Mood::Happy {
@@ -225,12 +241,36 @@ fn person(i: usize, mood: Mood) -> Bust {
         b.egg(m + vec3(0.0, 0.046, 0.016), vec3(0.092, 0.024, 0.030), 0xFFF8EC).k = 0.004;
         b.egg(m + vec3(0.0, -0.050, 0.020), vec3(0.085, 0.034, 0.028), 0xC85A56).k = 0.004;
         let p: Vec<Vec3> = (0..=8).map(|k| { let t = k as f32 / 4.0 - 1.0; on(t * 0.175, -0.255 - 0.080 * (1.0 - t * t) + 0.045, 0.012) }).collect();
-        if matches!(i, 6 | 9) { b.string(&p.iter().map(|q| *q - vec3(0.0, 0.062, -0.012)).collect::<Vec<_>>(), 0.024, w.lip); }
+        if f.lips { b.string(&p.iter().map(|q| *q - vec3(0.0, 0.062, -0.012)).collect::<Vec<_>>(), 0.024, w.lip); }
     } else {
-        let wide = if matches!(i, 2 | 5 | 9) { 0.165 } else { 0.135 };
+        let wide = f.wide;
         let p: Vec<Vec3> = (0..=8).map(|k| { let t = k as f32 / 4.0 - 1.0; on(t * wide, -0.225 - 0.052 * (1.0 - t * t), 0.008) }).collect();
-        b.string(&p, if matches!(i, 6 | 9) { 0.030 } else { 0.019 }, w.lip);
+        b.string(&p, if f.lips { 0.030 } else { 0.019 }, w.lip);
     }
+    (b, Some(skull))
+}
+
+fn person(i: usize, mood: Mood) -> Bust {
+    let w = [
+        Who { skin: 0xEBC0A0, hair: 0xC9C5C2, cloth: 0x7D5A8A, brow: 0.030, head: vec3(0.61, 0.64, 0.58), eye: 0.062, lip: 0x9C4A48 },
+        Who { skin: 0xE0A080, hair: 0xE9E4DA, cloth: 0x2F4664, brow: 0.050, head: vec3(0.62, 0.68, 0.58), eye: 0.058, lip: 0x8A3F38 },
+        Who { skin: 0xF0C4A2, hair: 0xB0602C, cloth: 0xE0AE3C, brow: 0.024, head: vec3(0.64, 0.60, 0.58), eye: 0.082, lip: 0xA84C48 },
+        Who { skin: 0xD8A078, hair: 0x3A2A22, cloth: 0xEFEBE2, brow: 0.046, head: vec3(0.66, 0.66, 0.60), eye: 0.060, lip: 0x8A4038 },
+        Who { skin: 0xE8BE94, hair: 0x2A2628, cloth: 0x4C705A, brow: 0.030, head: vec3(0.57, 0.68, 0.56), eye: 0.060, lip: 0x96504A },
+        Who { skin: 0x8A5638, hair: 0x241C1A, cloth: 0xB6503C, brow: 0.040, head: vec3(0.59, 0.68, 0.57), eye: 0.064, lip: 0x5E2A26 },
+        Who { skin: 0xC98A60, hair: 0x2C1E1C, cloth: 0xA03C5E, brow: 0.026, head: vec3(0.55, 0.66, 0.55), eye: 0.070, lip: 0xB03038 },
+        Who { skin: 0xF0CBA6, hair: 0x2E2624, cloth: 0x64864E, brow: 0.026, head: vec3(0.60, 0.62, 0.56), eye: 0.066, lip: 0xA85450 },
+        Who { skin: 0xEBB898, hair: 0xBC6530, cloth: 0x3C6C94, brow: 0.042, head: vec3(0.57, 0.70, 0.56), eye: 0.058, lip: 0x93473F },
+        Who { skin: 0x70422C, hair: 0x2A1C18, cloth: 0xC87832, brow: 0.032, head: vec3(0.63, 0.65, 0.58), eye: 0.068, lip: 0x8C2F34 },
+    ].into_iter().nth(i).unwrap();
+    let f = Face {
+        nose: match i { 1 => 0.135, 2 => 0.080, 3 => 0.130, 6 | 7 => 0.082, _ => 0.105 }, small: if i == 2 { 0.82 } else { 1.0 }, brow: if i == 9 || i == 5 { 0x1E1614 } else { w.hair },
+        lashes: matches!(i, 6 | 9 | 0), lips: matches!(i, 6 | 9), wide: if matches!(i, 2 | 5 | 9) { 0.165 } else { 0.135 },
+    };
+    let (mut b, skull) = plain(&w, &f, mood, i as f32 * 3.7 + 1.3);
+    let Some(skull) = skull else { return b };
+    let on = |x: f32, y: f32, out: f32| skull.on(x, y, out);
+    let h = w.head;
     // What makes everybody themselves.
     let shell = |b: &mut Bust, grow: f32, n: Vec3, o: f32| { b.add(Form::Shell(h * grow, n.normalize(), o), HEAD + vec3(0.0, 0.02, -0.02), w.hair); };
     let glasses = |b: &mut Bust, r: f32, c: u32| {
@@ -366,41 +406,266 @@ fn flower(b: &mut Bust, m: Vec3, c: u32, mid: u32, r: f32) {
     b.orb(m + vec3(0.0, 0.0, r * 0.4), r * 0.5, mid).k = 0.006;
 }
 
+/// Pictures in a grid, and which parts of them are dyed.
+fn cells(jobs: &[usize], fine: usize, make: impl Fn(usize) -> Bust + Sync) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(2));
+    std::thread::scope(|s| {
+        (0..threads).map(|_| s.spawn(|| {
+            let mut mine = Vec::new();
+            while let Some(k) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let b = make(*k);
+                let (mut px, mut dyes) = (Vec::with_capacity(CELL * CELL * 4), Vec::with_capacity(CELL * CELL * 4));
+                for y in 0..CELL { for x in 0..CELL {
+                    let (mut c, mut a, mut dye) = (Vec3::ZERO, 0.0, [0.0f32; 3]);
+                    for i in 0..fine * fine {
+                        let u = (x as f32 + ((i % fine) as f32 + 0.5) / fine as f32) / CELL as f32;
+                        let v = (y as f32 + ((i / fine) as f32 + 0.5) / fine as f32) / CELL as f32;
+                        if let Some((l, d)) = b.light(vec3((u - 0.5) * 3.0, 1.60 - v * 3.0, 2.5)) { c += (l * 0.62).map(|c| ((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)).clamp(0.0, 1.0).powf(1.0 / 2.2)); a += 1.0; dye[d as usize] += 1.0; }
+                    }
+                    let c = if a > 0.0 { c / a } else { hex(0x8A6A50) };
+                    let c = Vec3::splat(c.dot(vec3(0.3, 0.59, 0.11))).lerp(c, 0.80);
+                    let byte = |v: f32| (v * 255.0 + 0.5) as u8;
+                    px.extend([c.x, c.y, c.z, a / (fine * fine) as f32].map(byte));
+                    let n = a.max(1.0);
+                    dyes.extend([byte(dye[1] / n), byte(dye[2] / n), 0, 255]);
+                } }
+                mine.push((*k, px, dyes));
+            }
+            mine
+        })).collect::<Vec<_>>().into_iter().flat_map(|t| t.join().unwrap()).collect()
+    })
+}
+
+fn save(path: &str, w: usize, h: usize, px: &[u8]) {
+    let mut e = png::Encoder::new(std::fs::File::create(path).unwrap(), w as u32, h as u32);
+    e.set_color(png::ColorType::Rgba);
+    e.write_header().unwrap().write_image_data(px).unwrap();
+}
+fn put(out: &mut [u8], w: usize, x: usize, y: usize, px: &[u8]) {
+    for r in 0..CELL { out[((y + r) * w + x) * 4..][..CELL * 4].copy_from_slice(&px[r * CELL * 4..][..CELL * 4]); }
+}
+const MOODS: [Mood; 4] = [Mood::Calm, Mood::Blink, Mood::Happy, Mood::Arm];
+
 /// Eight pictures in a row: two people with calm, blink, happy, arm.
 pub fn paint(dir: &str, fine: usize, only: Option<usize>) {
     let (cols, rows) = (8, PEOPLE.div_ceil(2));
     let (w, h) = (cols * CELL, rows * CELL);
     let mut out = vec![0u8; w * h * 4];
     let jobs: Vec<usize> = (0..PEOPLE * 4).filter(|k| only.is_none_or(|o| k / 4 == o)).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(2));
-    let cells: Vec<(usize, Vec<u8>)> = std::thread::scope(|s| {
-        (0..threads).map(|_| s.spawn(|| {
-            let mut mine = Vec::new();
-            while let Some(k) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                let b = person(k / 4, [Mood::Calm, Mood::Blink, Mood::Happy, Mood::Arm][k % 4]);
-                let mut px = Vec::with_capacity(CELL * CELL * 4);
-                for y in 0..CELL { for x in 0..CELL {
-                    let (mut c, mut a) = (Vec3::ZERO, 0.0);
-                    for i in 0..fine * fine {
-                        let u = (x as f32 + ((i % fine) as f32 + 0.5) / fine as f32) / CELL as f32;
-                        let v = (y as f32 + ((i / fine) as f32 + 0.5) / fine as f32) / CELL as f32;
-                        if let Some(l) = b.light(vec3((u - 0.5) * 3.0, 1.60 - v * 3.0, 2.5)) { c += (l * 0.62).map(|c| ((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)).clamp(0.0, 1.0).powf(1.0 / 2.2)); a += 1.0; }
-                    }
-                    let c = if a > 0.0 { c / a } else { hex(0x8A6A50) };
-                    let c = Vec3::splat(c.dot(vec3(0.3, 0.59, 0.11))).lerp(c, 0.80);
-                    px.extend([c.x, c.y, c.z, a / (fine * fine) as f32].map(|v| (v * 255.0 + 0.5) as u8));
-                } }
-                mine.push((*k, px));
-            }
-            mine
-        })).collect::<Vec<_>>().into_iter().flat_map(|t| t.join().unwrap()).collect()
-    });
-    for (k, px) in cells {
-        let (x, y) = (k % cols * CELL, k / cols * CELL);
-        for r in 0..CELL { out[((y + r) * w + x) * 4..][..CELL * 4].copy_from_slice(&px[r * CELL * 4..][..CELL * 4]); }
+    for (k, px, _) in cells(&jobs, fine, |k| person(k / 4, MOODS[k % 4])) { put(&mut out, w, k % cols * CELL, k / cols * CELL, &px); }
+    save(&format!("{dir}/faces.png"), w, h, &out);
+}
+
+/// The guests of the auction, one picture for each: the four moods, below them the dyes.
+pub fn paint_guests(dir: &str, fine: usize) {
+    let jobs: Vec<usize> = (0..GUESTS * 4).collect();
+    let (w, h) = (4 * CELL, 2 * CELL);
+    let mut out = vec![vec![0u8; w * h * 4]; GUESTS];
+    for (k, px, dyes) in cells(&jobs, fine, |k| guest(k / 4, MOODS[k % 4])) {
+        put(&mut out[k / 4], w, k % 4 * CELL, 0, &px);
+        put(&mut out[k / 4], w, k % 4 * CELL, CELL, &dyes);
     }
-    let mut e = png::Encoder::new(std::fs::File::create(format!("{dir}/faces.png")).unwrap(), w as u32, h as u32);
-    e.set_color(png::ColorType::Rgba);
-    e.write_header().unwrap().write_image_data(&out).unwrap();
+    for (i, o) in out.iter().enumerate() { save(&format!("{dir}/guest{i:02}.png"), w, h, o); }
+}
+
+pub const GUESTS: usize = 24;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hair { None, Short, Bob, Long, Curls, Bun, Braids, Side, Tail, Spikes, Ring, Puffs, Knot }
+#[derive(Clone, Copy, PartialEq)]
+enum Hat { None, Beret, Top, Beanie, Bowler, Veil, Turban, Fedora, Wide, Flowers, Phones, Band, Cap }
+#[derive(Clone, Copy, PartialEq)]
+enum Beard { None, Lip, Goat, Full, Stubble }
+#[derive(Clone, Copy, PartialEq)]
+enum Dress { Sweater, Tie, Suit, Straps, Scarf, Hood, Beads, Buttons, Collar }
+
+/// Somebody nobody knows. Clothes are left white, the game dyes them.
+fn guest(i: usize, mood: Mood) -> Bust {
+    use {Beard as B, Dress as D, Hair as H, Hat as A, Weave as W};
+    let (pale, rose, tan, olive, brown, dark) = (0xF2CDAE, 0xE8B494, 0xD9A078, 0xC08A5E, 0x8C5A3C, 0x68402C);
+    // Skin, hair colour, head, eyes, nose; hair, hat, beard, dress, weave; glasses, woman, child.
+    type G = (u32, u32, [f32; 3], f32, f32, Hair, Hat, Beard, Dress, Weave, bool, bool, bool);
+    let g: G = [
+        (rose, 0xD8D4CE, [0.60, 0.68, 0.58], 0.056, 0.132, H::Ring, A::None, B::Lip, D::Suit, W::Plain, false, false, false),
+        (pale, 0xA8432A, [0.57, 0.64, 0.56], 0.070, 0.082, H::Bob, A::Beret, B::None, D::Scarf, W::Stripes, false, true, false),
+        (tan, 0x4A3426, [0.60, 0.67, 0.58], 0.062, 0.110, H::Short, A::Beanie, B::Stubble, D::Hood, W::Plain, false, false, false),
+        (olive, 0x2A1E1A, [0.57, 0.65, 0.56], 0.072, 0.086, H::None, A::Veil, B::None, D::Sweater, W::Plain, false, true, false),
+        (olive, 0x221A18, [0.60, 0.69, 0.58], 0.060, 0.120, H::None, A::Turban, B::Full, D::Buttons, W::Plain, false, false, false),
+        (dark, 0x1E1614, [0.62, 0.60, 0.57], 0.082, 0.078, H::Braids, A::None, B::None, D::Straps, W::Stripes, false, true, true),
+        (pale, 0x6A6460, [0.56, 0.72, 0.56], 0.056, 0.124, H::Short, A::Top, B::Goat, D::Suit, W::Plain, false, false, false),
+        (pale, 0xE2C078, [0.56, 0.66, 0.55], 0.072, 0.080, H::Long, A::None, B::None, D::Beads, W::Plain, false, true, false),
+        (brown, 0x201814, [0.60, 0.66, 0.58], 0.064, 0.112, H::Curls, A::Phones, B::None, D::Sweater, W::Stripes, false, false, false),
+        (rose, 0xE6E2DC, [0.63, 0.62, 0.59], 0.058, 0.108, H::Curls, A::None, B::None, D::Beads, W::Dots, true, true, false),
+        (pale, 0xD89A4A, [0.62, 0.60, 0.58], 0.080, 0.078, H::Spikes, A::None, B::None, D::Hood, W::Stripes, false, false, true),
+        (olive, 0x2E221C, [0.59, 0.67, 0.58], 0.060, 0.122, H::Short, A::Fedora, B::Lip, D::Collar, W::Plain, false, false, false),
+        (pale, 0x1E1A1C, [0.58, 0.64, 0.56], 0.066, 0.076, H::Tail, A::None, B::None, D::Collar, W::Checks, true, true, false),
+        (brown, 0x241A18, [0.58, 0.64, 0.56], 0.074, 0.092, H::Puffs, A::None, B::None, D::Sweater, W::Dots, false, true, false),
+        (rose, 0xDDBB74, [0.57, 0.70, 0.56], 0.060, 0.108, H::Side, A::None, B::None, D::Tie, W::Plain, false, false, false),
+        (pale, 0x8A5632, [0.56, 0.65, 0.55], 0.074, 0.080, H::Long, A::Flowers, B::None, D::Buttons, W::Plain, false, true, false),
+        (rose, 0xB25A2A, [0.64, 0.67, 0.60], 0.058, 0.130, H::None, A::None, B::Full, D::Collar, W::Checks, false, false, false),
+        (rose, 0xE4E0DA, [0.61, 0.67, 0.58], 0.056, 0.126, H::Ring, A::Bowler, B::Lip, D::Tie, W::Plain, true, false, false),
+        (tan, 0x7A4A8E, [0.58, 0.63, 0.56], 0.074, 0.084, H::Side, A::None, B::None, D::Sweater, W::Plain, false, true, false),
+        (tan, 0x3A2820, [0.58, 0.68, 0.57], 0.060, 0.106, H::Knot, A::None, B::Full, D::Buttons, W::Stripes, false, false, false),
+        (rose, 0x2A2022, [0.55, 0.67, 0.55], 0.070, 0.084, H::Bob, A::Wide, B::None, D::Beads, W::Plain, false, true, false),
+        (rose, 0x7A4A2C, [0.63, 0.60, 0.58], 0.084, 0.076, H::Braids, A::Cap, B::None, D::Straps, W::Dots, false, true, true),
+        (pale, 0x9A948E, [0.57, 0.70, 0.56], 0.056, 0.122, H::Side, A::None, B::Goat, D::Scarf, W::Plain, true, false, false),
+        (olive, 0x2C1E1A, [0.58, 0.64, 0.56], 0.072, 0.088, H::Bun, A::Band, B::None, D::Straps, W::Checks, false, true, false),
+    ][i];
+    let (skin, hair, [hx, hy, hz], eye, nose, style, hat, beard, dress, weave, glasses, woman, child) = g;
+    let w = Who { skin, hair, cloth: DYE, brow: if woman || child { 0.025 } else { 0.042 }, head: vec3(hx, hy, hz), eye, lip: if skin == dark || skin == brown { 0x6E302A } else if woman && !child { 0xB4403E } else { 0x99504A } };
+    let f = Face { nose, small: if child { 0.82 } else { 1.0 }, brow: hair, lashes: woman, lips: woman && !child, wide: if child { 0.16 } else { 0.135 } };
+    let (mut b, skull) = plain(&w, &f, mood, i as f32 * 2.9 + 40.0);
+    b.weave = weave;
+    let Some(skull) = skull else { return b };
+    let on = |x: f32, y: f32, out: f32| skull.on(x, y, out);
+    let h = w.head;
+    let gold = 0xDCAE3E;
+    let covered = matches!(hat, A::Beret | A::Top | A::Beanie | A::Bowler | A::Fedora | A::Wide | A::Cap);
+    let shell = |b: &mut Bust, grow: f32, n: Vec3, o: f32, c: u32| { b.add(Form::Shell(h * grow, n.normalize(), o), HEAD + vec3(0.0, 0.02, -0.02), c); };
+    let sides = |b: &mut Bust, low: f32, r: f32| for s in [-1.0f32, 1.0] { b.bone(vec3((h.x + 0.01) * s, 0.34, 0.06), vec3((h.x + 0.01) * s, low, 0.08), r, r * 0.7, hair); };
+    match style {
+        H::None => {}
+        H::Short => { shell(&mut b, 1.06, vec3(0.0, -0.42, 0.90), 0.02, hair); sides(&mut b, 0.06, 0.08); }
+        H::Bob => {
+            shell(&mut b, 1.10, vec3(0.0, -0.32, 0.95), 0.14, hair);
+            for s in [-1.0f32, 1.0] { b.egg(vec3(0.60 * s, -0.08, 0.02), vec3(0.14, 0.42, 0.28), hair); }
+            for k in 0..7 { let x = -0.36 + 0.12 * k as f32; b.bone(vec3(x, 0.58, 0.34), on(x, 0.42, 0.03), 0.10, 0.060, hair); }
+        }
+        H::Long => {
+            shell(&mut b, 1.09, vec3(0.0, -0.50, 0.86), 0.08, hair);
+            for s in [-1.0f32, 1.0] {
+                b.bone(vec3(0.10 * s, 0.76, 0.24), vec3(0.56 * s, 0.30, 0.24), 0.11, 0.12, hair);
+                for (k, z) in [0.12f32, -0.08].into_iter().enumerate() { b.string(&[vec3(0.62 * s, 0.30, z), vec3(0.68 * s, -0.20, z), vec3((0.62 + 0.08 * k as f32) * s, -0.70, z + 0.08), vec3(0.58 * s, -1.16, z + 0.28)], 0.125, hair); }
+            }
+            for q in b.parts.iter_mut().rev().take(12) { q.k = 0.05; }
+        }
+        H::Curls | H::Puffs => {
+            let (n, r, low) = if style == H::Curls { (130, if i == 8 { 0.13 } else { 0.115 }, -0.05) } else { (0, 0.0, 0.0) };
+            for k in 0..n {
+                let y = 1.0 - (1.0 - low) * (k as f32 + 0.5) / n as f32;
+                let a = k as f32 * 2.39996;
+                let s = (1.0 - y * y).max(0.0).sqrt();
+                let d = vec3(a.sin() * s, y, a.cos() * s);
+                if d.z > 0.30 && d.y < 0.60 { continue }
+                b.orb(HEAD + vec3(0.0, 0.03, -0.03) + d * h * 1.04, r * (0.88 + 0.24 * hash(k as i32, 7, i as i32)), hair).k = 0.03;
+            }
+            if style == H::Puffs {
+                shell(&mut b, 1.05, vec3(0.0, -0.50, 0.86), 0.03, hair);
+                for s in [-1.0f32, 1.0] {
+                    for k in 0..34 { let y = 1.0 - 2.0 * (k as f32 + 0.5) / 34.0; let a = k as f32 * 2.39996; let q = (1.0 - y * y).sqrt(); b.orb(vec3(0.56 * s, 0.74, -0.10) + vec3(a.sin() * q, y, a.cos() * q) * 0.24, 0.085, hair).k = 0.03; }
+                    b.orb(vec3(0.42 * s, 0.60, -0.04), 0.10, DYE2);
+                }
+            }
+        }
+        H::Bun | H::Knot | H::Tail => {
+            shell(&mut b, 1.07, vec3(0.0, -0.52, 0.85), 0.04, hair);
+            match style {
+                H::Bun => { b.egg(vec3(0.0, 0.96, -0.08), vec3(0.29, 0.25, 0.26), hair); }
+                H::Knot => { b.orb(vec3(0.0, 0.92, -0.05), 0.17, hair); b.add(Form::Ring(0.11, 0.04), vec3(0.0, 0.78, -0.04), DYE2).turn = Mat3::from_rotation_x(1.5); sides(&mut b, 0.08, 0.07); }
+                _ => {
+                    b.string(&[vec3(0.30, 0.80, -0.30), vec3(0.72, 0.74, -0.34), vec3(0.92, 0.30, -0.30), vec3(0.88, -0.30, -0.22)], 0.14, hair);
+                    b.orb(vec3(0.42, 0.80, -0.24), 0.13, DYE2);
+                    for k in 0..6 { let x = -0.32 + 0.128 * k as f32; b.bone(vec3(x, 0.64, 0.30), on(x, 0.45, 0.03), 0.10, 0.055, hair); }
+                }
+            }
+        }
+        H::Braids => {
+            shell(&mut b, 1.07, vec3(0.0, -0.50, 0.86), 0.05, hair);
+            for s in [-1.0f32, 1.0] {
+                for k in 0..6 { let t = k as f32 / 5.0; b.orb(vec3((0.64 + 0.10 * (t * 3.0).sin()) * s, 0.10 - 0.86 * t, 0.06 + 0.22 * t), 0.125 - 0.03 * t, hair).k = 0.02; }
+                b.orb(vec3(0.66 * s, -0.86, 0.32), 0.085, DYE2);
+            }
+        }
+        H::Side => {
+            shell(&mut b, 1.07, vec3(0.0, -0.46, 0.88), 0.05, hair);
+            b.egg(vec3(-0.12, 0.70, 0.26), vec3(0.44, 0.17, 0.27), hair).turn = Mat3::from_rotation_z(0.18);
+            b.egg(vec3(0.38, 0.58, 0.24), vec3(0.21, 0.21, 0.22), hair).turn = Mat3::from_rotation_z(-0.7);
+            sides(&mut b, if woman { -0.10 } else { 0.08 }, 0.09);
+        }
+        H::Spikes => {
+            shell(&mut b, 1.05, vec3(0.0, -0.46, 0.88), 0.03, hair);
+            for k in 0..26 {
+                let y = 1.0 - 0.62 * (k as f32 + 0.5) / 26.0;
+                let a = k as f32 * 2.39996;
+                let s = (1.0 - y * y).sqrt();
+                let d = vec3(a.sin() * s, y, a.cos() * s);
+                if d.z > 0.4 && d.y < 0.66 { continue }
+                let p = HEAD + d * h;
+                b.bone(p, p + (d + vec3(0.25, 0.3, 0.1)) * 0.20, 0.12, 0.022, hair).k = 0.03;
+            }
+        }
+        H::Ring => for s in [-1.0f32, 1.0] { for k in 0..7 { let a = 0.75 + k as f32 * 0.24; b.orb(vec3(a.sin() * (h.x + 0.05) * s, 0.16 + 0.05 * (k % 2) as f32, a.cos() * 0.46), 0.12, hair).k = 0.05; } },
+    }
+    match beard {
+        B::None => {}
+        B::Lip | B::Goat | B::Full => {
+            for s in [-1.0f32, 1.0] { b.bone(on(0.03 * s, -0.120, 0.05), on(0.25 * s, -0.160, 0.03), 0.070, if beard == B::Lip { 0.045 } else { 0.030 }, hair); if beard == B::Lip { b.bone(on(0.25 * s, -0.160, 0.03), on(0.37 * s, -0.070, 0.03), 0.045, 0.018, hair); } }
+            if beard == B::Goat { for k in 0..5 { let t = k as f32 / 4.0; b.orb(vec3(0.0, -0.44 - 0.26 * t, 0.50 - 0.05 * t), 0.13 - 0.07 * t, hair).k = 0.05; } }
+            if beard == B::Full { for k in 0..46 {
+                let (u, v) = ((k % 9) as f32 / 8.0 * 2.0 - 1.0, (k / 9) as f32 / 4.0);
+                let x = u * (0.60 - 0.26 * v);
+                if x.abs() < 0.20 && v < 0.3 { continue }
+                let y = -0.10 - 0.52 * v - 0.10 * (1.0 - u * u) + 0.14 * u * u;
+                b.orb(vec3(x, y, (0.50 - 0.42 * u * u + 0.03 * v).max(0.02)), 0.125, hair).k = 0.05;
+            } }
+        }
+        B::Stubble => for k in 0..19 { let u = k as f32 / 9.0 - 1.0; let a = u * 1.35; b.orb(vec3(a.sin() * h.x * 0.94, -0.46 + 0.46 * (1.0 - a.cos()), 0.20 + 0.27 * a.cos()), 0.080, hair).k = 0.06; },
+    }
+    if glasses {
+        let r = 0.145;
+        let c = if i == 12 { 0xB8862E } else { 0x2A2422 };
+        for s in [-1.0f32, 1.0] {
+            let m = on(0.225 * s, 0.150, 0.055);
+            let q = b.add(Form::Ring(r, 0.019), m, c);
+            (q.turn, q.k, q.gloss) = (Mat3::from_rotation_y(0.28 * s), 0.004, 0.7);
+            b.string(&[m + vec3(r * s, 0.03, -0.04), vec3(h.x * 1.05 * s, 0.17, 0.05)], 0.016, c);
+        }
+        b.string(&[on(-0.225 + r, 0.17, 0.075), on(0.0, 0.195, 0.085), on(0.225 - r, 0.17, 0.075)], 0.017, c);
+    }
+    let flat = |t: f32| Mat3::from_rotation_x(1.5708 + t);
+    let brim = |b: &mut Bust, y: f32, r: Vec3, c: u32| { b.egg(vec3(0.0, y, 0.0), r, c).turn = Mat3::from_rotation_x(0.12); };
+    match hat {
+        A::None => {}
+        A::Beret => { b.egg(vec3(0.14, 0.72, -0.02), vec3(0.76, 0.24, 0.68), DYE2).turn = Mat3::from_rotation_z(-0.22); b.bone(vec3(0.22, 0.92, -0.02), vec3(0.26, 1.04, -0.02), 0.035, 0.03, DYE2); }
+        A::Top => { b.bone(vec3(0.0, 0.70, -0.02), vec3(0.0, 0.88, -0.03), 0.47, 0.49, DYE2); b.egg(vec3(0.0, 1.24, -0.03), vec3(0.54, 0.13, 0.52), DYE2).k = 0.10; brim(&mut b, 0.52, vec3(0.86, 0.07, 0.80), DYE2); b.add(Form::Ring(0.50, 0.07), vec3(0.0, 0.64, -0.01), 0x2A2422).turn = flat(0.0); }
+        A::Beanie => { b.bone(vec3(0.0, 0.42, -0.04), vec3(0.0, 0.62, -0.05), 0.60, 0.50, DYE2); b.add(Form::Ring(0.57, 0.11), vec3(0.0, 0.46, -0.02), DYE2).turn = flat(-0.10); b.orb(vec3(0.0, 1.16, -0.06), 0.18, 0xF1EADB); }
+        A::Bowler => { b.bone(vec3(0.0, 0.56, -0.03), vec3(0.0, 0.70, -0.03), 0.53, 0.50, DYE2); brim(&mut b, 0.54, vec3(0.82, 0.075, 0.78), DYE2); b.add(Form::Ring(0.545, 0.05), vec3(0.0, 0.63, -0.02), 0x2A2422).turn = flat(0.0); }
+        A::Fedora => { b.egg(vec3(0.0, 0.80, -0.03), vec3(0.54, 0.40, 0.52), DYE2); brim(&mut b, 0.56, vec3(1.02, 0.07, 0.90), DYE2); b.add(Form::Ring(0.545, 0.055), vec3(0.0, 0.67, -0.02), 0x3A2A22).turn = flat(0.05); }
+        A::Wide => { b.egg(vec3(0.0, 0.76, -0.04), vec3(0.56, 0.32, 0.54), DYE2); brim(&mut b, 0.62, vec3(1.18, 0.07, 1.0), DYE2); b.add(Form::Ring(0.56, 0.06), vec3(0.0, 0.70, -0.03), 0xF1EADB).turn = flat(0.05); flower(&mut b, vec3(0.42, 0.76, 0.42), 0xF1EADB, gold, 0.095); }
+        A::Veil => {
+            b.add(Form::Shell(h * 1.16, vec3(0.0, -0.30, 0.95).normalize(), 0.20), HEAD + vec3(0.0, 0.03, -0.05), DYE2).k = 0.05;
+            for s in [-1.0f32, 1.0] { b.string(&[vec3(0.60 * s, 0.30, 0.16), vec3(0.62 * s, -0.10, 0.20), vec3(0.46 * s, -0.50, 0.32), vec3(0.10 * s, -0.74, 0.44)], 0.135, DYE2); }
+            b.bone(vec3(-0.40, -0.72, 0.24), vec3(0.42, -0.86, 0.30), 0.20, 0.22, DYE2);
+            for q in b.parts.iter_mut().rev().take(7) { q.k = 0.07; }
+        }
+        A::Turban => for k in 0..5 { let s = if k % 2 == 0 { 1.0 } else { -1.0 }; b.add(Form::Ring(0.52 - 0.055 * k as f32, 0.135), vec3(0.0, 0.48 + 0.115 * k as f32, -0.04), DYE2).turn = Mat3::from_rotation_z(0.16 * s) * flat(-0.10); if k == 4 { b.egg(vec3(0.0, 0.92, -0.04), vec3(0.34, 0.20, 0.34), DYE2); b.egg(vec3(0.0, 0.62, 0.56), vec3(0.075, 0.095, 0.05), gold).gloss = 0.9; } },
+        A::Flowers => for k in 0..9 { let a = -1.45 + k as f32 * 0.3625; flower(&mut b, vec3(a.sin() * 0.62, 0.50 + 0.13 * a.cos(), 0.44 * a.cos() + 0.04), if k % 2 == 0 { DYE2 } else { 0xF6EFE4 }, gold, if k % 2 == 0 { 0.095 } else { 0.075 }); },
+        A::Phones => { let p: Vec<Vec3> = (0..=14).map(|k| { let a = -1.5 + k as f32 * 0.2143; vec3(a.sin() * 0.76, 0.10 + a.cos() * 0.86, 0.02) }).collect(); b.string(&p, 0.065, DYE2); for s in [-1.0f32, 1.0] { b.egg(vec3(0.74 * s, 0.08, 0.0), vec3(0.13, 0.22, 0.22), DYE2); b.egg(vec3(0.66 * s, 0.08, 0.0), vec3(0.10, 0.24, 0.24), 0x2A2624); } }
+        A::Band => { b.add(Form::Ring(0.585, 0.085), vec3(0.0, 0.47, -0.02), DYE2).turn = flat(-0.35); for s in [-1.0f32, 1.0] { b.egg(vec3(0.13 * s, 0.76, 0.42), vec3(0.15, 0.085, 0.07), DYE2).turn = Mat3::from_rotation_z(0.55 * s); } }
+        A::Cap => { b.bone(vec3(0.0, 0.44, -0.04), vec3(0.0, 0.56, -0.05), 0.60, 0.55, DYE2); b.egg(vec3(0.0, 0.50, 0.60), vec3(0.44, 0.055, 0.36), DYE2).turn = Mat3::from_rotation_x(0.22); b.orb(vec3(0.0, 1.10, -0.05), 0.055, 0xF1EADB); }
+    }
+    if covered && matches!(style, H::Short | H::Ring) { sides(&mut b, 0.05, 0.07); }
+    let neck = |b: &mut Bust, c: u32| { b.egg(vec3(0.0, -1.35, 0.30), vec3(0.25, 0.52, 0.21), c); };
+    match dress {
+        D::Sweater => {}
+        D::Tie | D::Suit | D::Collar => {
+            if dress != D::Collar { neck(&mut b, 0xF1EADB); }
+            for s in [-1.0f32, 1.0] { b.bone(vec3(0.10 * s, -0.86, 0.38), vec3(0.34 * s, -0.94, 0.30), 0.075, 0.055, if dress == D::Collar { DYE } else { 0xF1EADB }); }
+            if dress == D::Tie { b.orb(vec3(0.0, -0.93, 0.47), 0.075, DYE2); b.bone(vec3(0.0, -1.0, 0.48), vec3(0.0, -1.36, 0.54), 0.06, 0.10, DYE2); }
+            if dress == D::Suit {
+                for s in [-1.0f32, 1.0] { b.bone(vec3(0.03 * s, -0.92, 0.47), vec3(0.18 * s, -0.92, 0.44), 0.045, 0.095, DYE2); b.bone(vec3(0.34 * s, -0.92, 0.30), vec3(0.14 * s, -1.46, 0.54), 0.085, 0.07, DYE); }
+                b.orb(vec3(0.0, -0.92, 0.49), 0.055, DYE2);
+            }
+            if dress == D::Collar { for k in 0..3 { b.orb(vec3(0.0, -1.02 - 0.16 * k as f32, 0.46 + 0.03 * k as f32), 0.034, 0xF6EFE4).gloss = 0.5; } }
+        }
+        D::Straps => for s in [-1.0f32, 1.0] { b.bone(vec3(0.34 * s, -0.86, 0.30), vec3(0.30 * s, -1.6, 0.52), 0.07, 0.07, 0x4E6684); b.orb(vec3(0.32 * s, -1.22, 0.50), 0.05, gold).gloss = 0.7; },
+        D::Scarf => { b.add(Form::Ring(0.36, 0.145), vec3(0.0, -0.76, 0.02), DYE2).turn = Mat3::from_rotation_x(1.30); b.bone(vec3(0.16, -0.88, 0.44), vec3(0.24, -1.40, 0.56), 0.115, 0.13, DYE2); }
+        D::Hood => { b.add(Form::Ring(0.46, 0.155), vec3(0.0, -0.72, -0.10), DYE).turn = Mat3::from_rotation_x(1.12); for s in [-1.0f32, 1.0] { b.bone(vec3(0.12 * s, -0.90, 0.44), vec3(0.14 * s, -1.26, 0.52), 0.022, 0.022, DYE2); } }
+        D::Beads => for k in 0..11 { let a = -1.3 + k as f32 * 0.26; b.orb(vec3(a.sin() * 0.38, -0.92 - 0.12 * a.cos(), 0.24 + 0.19 * a.cos()), 0.052, if k % 2 == 0 { DYE2 } else { 0xF3ECDF }).gloss = 0.7; },
+        D::Buttons => { b.bone(vec3(0.0, -0.86, 0.40), vec3(0.0, -1.6, 0.52), 0.05, 0.05, DYE2); for k in 0..3 { b.orb(vec3(0.0, -0.98 - 0.17 * k as f32, 0.50 + 0.025 * k as f32), 0.042, gold).gloss = 0.8; } }
+    }
+    if woman && !child && !matches!(hat, A::Veil | A::Phones) && !matches!(style, H::Bob | H::Long) { for s in [-1.0f32, 1.0] { b.add(Form::Ring(0.085, 0.022), vec3((h.x + 0.03) * s, -0.17, 0.05), gold).gloss = 0.9; } }
+    if child { for s in [-1.0f32, 1.0] { for (x, y) in [(0.26, -0.02), (0.33, 0.03), (0.38, -0.04)] { b.orb(on(x * s, y, -0.008), 0.017, if skin == dark { 0x3E2218 } else { 0xB87850 }).k = 0.002; } } }
+    b
 }

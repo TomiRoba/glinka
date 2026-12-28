@@ -135,7 +135,13 @@ impl Vase {
         v.band_at = rng.range(0.3, 0.8);
         if level > 0 && !reliefs.is_empty() && rng.chance(0.45) {
             let kind = rng.pick(reliefs);
-            v.carve.push(Carve { kind, at: rng.pick(&[0.2, 0.3, 0.5, 0.75]), width: rng.range(0.2, 0.36), count: rng.pick(&[12, 16, 20, 24]), depth: rng.pick(&[-0.7, 0.7]) });
+            // On a thin stem nobody would notice it.
+            let width = rng.range(0.24, 0.36);
+            let thin = |at: f32| (0..5).map(|i| v.wide(at + (i as f32 / 4.0 - 0.5) * width)).fold(1.0, f32::min);
+            let spots = [0.2, 0.3, 0.5, 0.75];
+            let wide: Vec<f32> = spots.iter().copied().filter(|at| thin(*at) > 0.095).collect();
+            let at = if wide.is_empty() { spots.into_iter().max_by(|a, b| thin(*a).total_cmp(&thin(*b))).unwrap() } else { rng.pick(&wide) };
+            v.carve.push(Carve { kind, at, width, count: rng.pick(&[10, 12, 14, 16]), depth: rng.pick(&[-1.0, 1.0]) });
         }
         v
     }

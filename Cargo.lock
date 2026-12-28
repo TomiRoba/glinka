@@ -132,7 +132,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bake"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "glinka-core",
  "png",
@@ -677,7 +677,7 @@ checksum = "8babf46d4c1c9d92deac9f7be466f76dfc4482b6452fc5024b5e8daf6ffeb3ee"
 
 [[package]]
 name = "glinka"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cpal",
  "glinka-core",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "glinka-android"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "glinka-core",
  "jni 0.21.1",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "glinka-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fontdue",
  "glam",

@@ -176,7 +176,7 @@ impl Life {
 
     /// Path of the cat: height and depth.
     fn path(place: Place) -> (f32, f32, f32) {
-        match place { Place::Meadow => (room::LOG[0], room::LOG[1], 3.0), Place::Workshop => (0.0, -1.75, 3.2) }
+        match place { Place::Meadow => (room::LOG[0], room::LOG[1], 3.0), _ => (0.0, -1.75, 3.2) }
     }
 
     /// Lets the cat come now, for pictures.
@@ -293,7 +293,7 @@ impl Life {
         self.body.i.clear();
         self.body.skin.clear();
         self.body.hair = Some(0.0);
-        if self.cat.mood != Mood::Away {
+        if self.cat.mood != Mood::Away && place != Place::Hall {
             let (y, z, _) = Life::path(place);
             cat(&mut self.body, &self.cat, vec3(self.cat.x(), y, z), t, night);
         }
@@ -310,6 +310,7 @@ impl Life {
                 pendulum(s, t, clock);
                 if !night && self.birds < 0.0 { birds(s, -self.birds, t); }
             }
+            Place::Hall => {}
         }
     }
 }

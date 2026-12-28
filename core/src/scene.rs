@@ -411,17 +411,19 @@ pub struct Scene {
     fur: Option<Program>,
     /// The portraits of all customers.
     pub faces: glow::Texture,
+    /// Those who came to this auction.
+    pub guests: Option<glow::Texture>,
     blur: [Option<Program>; 2],
     copy: Program,
     body: Vec<(Buffer, Skin, Place, bool)>,
     /// Which places have been built.
-    built: [bool; 2],
+    built: [bool; 3],
     lights: Buffer,
     moving: Buffer,
     sphere: [Option<Buffer>; 2],
     screen: Buffer,
     wheel: Option<Model>,
-    times: [[Option<Time>; 2]; 2],
+    times: [[Option<Time>; 2]; 3],
     /// Landscape and its cover, wind and water, by day and by night.
     views: [Option<[glow::Texture; 2]>; 2],
     cloud: glow::Texture,
@@ -642,16 +644,16 @@ impl Scene {
         screen.fill(gl, &[[-1.0f32, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]], &[0, 1, 2, 0, 2, 3], glow::STATIC_DRAW);
         let dome = format!("{range}\n#define EYE vec3({:.3}, {:.3}, {:.3})", nature::EYE.x, nature::EYE.y, nature::EYE.z);
         Ok(Scene {
-            faces: texture(gl, faces.0, faces.1, 4, Some(&faces.2), Wrap::Clamp, false), folk: None, fur: None,
+            guests: None, faces: texture(gl, faces.0, faces.1, 4, Some(&faces.2), Wrap::Clamp, false), folk: None, fur: None,
             walls: [None, None], ground: None,
             dome: Program::new(gl, &dome, DOME_V, &format!("{TONE}{DOME_F}"), &["aP", "aU", "aC"])?,
             life: make(LIFE_V, LIFE_F, &["aP", "aN", "aC"])?,
             copy: Program::new(gl, "", FLAT_V, COPY_F, &["aP"])?,
-            blur: [None, None], built: [false; 2], moving: Buffer::new(gl), sphere: [None, None], screen, wheel: None, views: [None, None], cloud: cloud_texture(gl, &cloud), far: None,
+            blur: [None, None], built: [false; 3], moving: Buffer::new(gl), sphere: [None, None], screen, wheel: None, views: [None, None], cloud: cloud_texture(gl, &cloud), far: None,
             place: Place::Meadow, drift: 0.0, tint: Vec3::ONE,
             vase: make(VASE_V, VASE_F, &["aP", "aN", "aU"])?,
             glow: Program::new(gl, "", GLOW_V, GLOW_F, &["aP", "aU", "aC"])?,
-            body: Vec::new(), lights: Buffer::new(gl), times: [[None, None], [None, None]],
+            body: Vec::new(), lights: Buffer::new(gl), times: [[None, None], [None, None], [None, None]],
             tile, rough, plaster, wood, wall, bark, good: true, night: false, time: 0.0,
         })
     }
@@ -702,14 +704,15 @@ impl Scene {
     pub fn prepare(&mut self, gl: &Gl, night: bool) {
         self.build(gl);
         let (p, k) = (self.place as usize, usize::from(night));
-        macro_rules! pick { ($a:literal, $b:literal, $n:literal) => { [
+        macro_rules! pick { ($a:literal, $b:literal, $c:literal, $n:literal) => { [
             [include_bytes!(concat!("../assets/light/", $a, "_day", $n, ".webp")).as_slice(), include_bytes!(concat!("../assets/light/", $a, "_night", $n, ".webp")).as_slice()],
             [include_bytes!(concat!("../assets/light/", $b, "_day", $n, ".webp")).as_slice(), include_bytes!(concat!("../assets/light/", $b, "_night", $n, ".webp")).as_slice()],
+            [include_bytes!(concat!("../assets/light/", $c, "_day", $n, ".webp")).as_slice(), include_bytes!(concat!("../assets/light/", $c, "_night", $n, ".webp")).as_slice()],
         ][p][k] } }
         let mut files: Vec<&'static [u8]> = Vec::new();
         let light = self.times[p][k].is_none();
         let view = self.views[k].is_none();
-        if light { files.extend([pick!("meadow", "workshop", ""), pick!("meadow", "workshop", "_vase"), pick!("meadow", "workshop", "_room"), pick!("meadow", "workshop", "_soft")]); }
+        if light { files.extend([pick!("meadow", "workshop", "hall", ""), pick!("meadow", "workshop", "hall", "_vase"), pick!("meadow", "workshop", "hall", "_room"), pick!("meadow", "workshop", "hall", "_soft")]); }
         if view { files.extend([[include_bytes!("../assets/light/day_view.webp").as_slice(), include_bytes!("../assets/light/night_view.webp").as_slice()][k], [include_bytes!("../assets/light/day_mask.webp").as_slice(), include_bytes!("../assets/light/night_mask.webp").as_slice()][k]]); }
         if files.is_empty() { return }
         // The large pictures are unpacked at the same time.
@@ -738,7 +741,9 @@ impl Scene {
         match (self.place, self.night) {
             (Place::Meadow, false) => (nature::SUN.normalize(), nature::SUN_COLOR * 0.72),
             (Place::Meadow, true) => (vec3(-0.35, 0.62, -0.70).normalize(), vec3(0.62, 0.42, 0.22)),
-            (_, false) => (room::SUN.normalize(), room::SUN_COLOR * 0.5),
+            (Place::Workshop, false) => (room::SUN.normalize(), room::SUN_COLOR * 0.5),
+            // The chandelier in front of the vase.
+            (Place::Hall, _) => (vec3(-0.35, 0.80, 0.55).normalize(), if self.night { vec3(0.85, 0.56, 0.30) } else { vec3(2.1, 1.75, 1.3) }),
             _ => (vec3(0.75, 0.55, -0.6).normalize(), vec3(0.55, 0.32, 0.14)),
         }
     }
@@ -789,7 +794,7 @@ impl Scene {
         }
         let t = self.times[self.place as usize][usize::from(self.night)].as_ref().unwrap();
         // Outdoors the reflected surroundings are far away.
-        let (lo, hi) = if self.place == Place::Meadow { (vec3(-40.0, 0.0, -40.0), vec3(40.0, 40.0, 40.0)) } else { (vec3(-room::HALF, 0.0, room::BACK), vec3(room::HALF, room::TOP, room::FRONT)) };
+        let (lo, hi) = if self.place == Place::Meadow { (vec3(-40.0, 0.0, -40.0), vec3(40.0, 40.0, 40.0)) } else if self.place == Place::Hall { (vec3(-room::HALF, 0.0, room::HALL_BACK), vec3(room::HALF, room::HALL_TOP, room::FRONT)) } else { (vec3(-room::HALF, 0.0, room::BACK), vec3(room::HALF, room::TOP, room::FRONT)) };
         let p = self.walls[kind].as_ref().unwrap();
         p.bind(gl);
         p.m(gl, "uVP", &view.matrix());
@@ -840,7 +845,7 @@ impl Scene {
         p.v3(gl, "uExp", self.exposure());
         p.v3(gl, "uEye", view.eye);
         p.v3(gl, "uSunDir", dir);
-        p.v3(gl, "uSun", sun * if self.night { 0.35 } else if self.place == Place::Workshop { 0.22 } else { 0.8 });
+        p.v3(gl, "uSun", sun * if self.night { 0.35 } else if self.place != Place::Meadow { 0.22 } else { 0.8 });
         p.i(gl, "uSoft", 2);
         bind_cube(gl, 2, Some(t.soft));
         self.moving.bind(gl, &LAYOUT_LIFE);
@@ -864,7 +869,7 @@ impl Scene {
         p.v3(gl, "uExp", self.exposure());
         p.v3(gl, "uEye", view.eye);
         p.v3(gl, "uSunDir", dir);
-        p.v3(gl, "uSun", sun * if self.night { 0.35 } else if self.place == Place::Workshop { 0.22 } else { 0.8 });
+        p.v3(gl, "uSun", sun * if self.night { 0.35 } else if self.place != Place::Meadow { 0.22 } else { 0.8 });
         p.v3(gl, "uComb", life.comb());
         p.i(gl, "uSoft", 2);
         bind_cube(gl, 2, Some(t.soft));
@@ -882,9 +887,9 @@ impl Scene {
     /// The rows of the auction, from the back to the front.
     fn public(&mut self, gl: &Gl, view: &View, crowd: &mut Crowd) {
         let m = view.matrix();
-        let light = match (self.place, self.night) { (Place::Meadow, false) => vec3(1.0, 0.97, 0.88), (Place::Meadow, true) => vec3(0.66, 0.62, 0.72), (_, false) => vec3(1.0, 0.95, 0.88), _ => vec3(0.98, 0.80, 0.60) };
+        let light = if self.night { vec3(0.98, 0.84, 0.68) } else { vec3(1.0, 0.96, 0.90) };
         let half = (view.fov * 0.5).tan();
-        crowd.build(self.place, view.eye, view.at, if view.aspect < 0.72 { half * 0.72 } else { half * view.aspect }, light * self.tint);
+        crowd.build(view.eye, view.at, if view.aspect < 0.72 { half * 0.72 } else { half * view.aspect }, light * self.tint);
         if self.folk.is_none() { self.folk = Some(Program::new(gl, "", GLOW_V, FOLK_F, &["aP", "aU", "aC"]).unwrap_or_else(|e| panic!("{e}"))); }
         for r in 0..3 {
             let v = &crowd.folk[r];
@@ -894,7 +899,7 @@ impl Scene {
             p.bind(gl);
             p.m(gl, "uVP", &m);
             p.i(gl, "uT", 0);
-            bind(gl, 0, Some(self.faces));
+            bind(gl, 0, self.guests.or(Some(self.faces)));
             self.moving.bind(gl, &LAYOUT_GLOW);
             unsafe {
                 gl.depth_mask(false);
@@ -934,10 +939,12 @@ impl Scene {
             gl.disable(glow::BLEND);
             gl.disable(glow::CULL_FACE);
         }
-        self.sky(gl, view);
-        unsafe { gl.clear(glow::DEPTH_BUFFER_BIT) };
+        if self.place != Place::Hall {
+            self.sky(gl, view);
+            unsafe { gl.clear(glow::DEPTH_BUFFER_BIT) };
+        }
         self.solid(gl, view, false);
-        if let Some(at) = life.shadow(self.place) { self.shadow(gl, view, at, 0.10, 0.5); }
+        if let Some(at) = life.shadow(self.place).filter(|_| self.place != Place::Hall) { self.shadow(gl, view, at, 0.10, 0.5); }
         self.living(gl, view, &life.shapes);
         if !life.body.i.is_empty() { self.furry(gl, view, life); }
         self.haze(gl, view);
@@ -972,7 +979,7 @@ impl Scene {
                 gl.depth_mask(true);
             }
         }
-        if crowd.here() { self.public(gl, view, crowd); }
+        if crowd.here() && self.place == Place::Hall { self.public(gl, view, crowd); }
         self.solid(gl, view, true);
     }
 
@@ -1017,6 +1024,18 @@ impl Scene {
         let t = self.time;
         let dim = self.tint.max_element().min(1.0);
         match (self.place, self.night) {
+            (Place::Hall, night) => {
+                let k = if night { 1.0 } else { 0.55 };
+                for (g, r) in room::globes() { spot(g, r * 4.0, [0.26 * k, 0.17 * k, 0.08 * k]); }
+                spot(vec3(0.0, 2.68, -2.2), 1.5, [0.13 * k, 0.085 * k, 0.04 * k]);
+                let mut r = Rng::new(9);
+                for i in 0..if self.good { 22 } else { 8 } {
+                    let (a, b, c) = (r.unit(), r.unit(), r.unit());
+                    let p = vec3(-2.0 + 4.0 * (a + t * 0.012 * (0.3 + b)).fract(), 1.6 + 1.6 * (b + (t * 0.05 + i as f32).sin() * 0.05), -3.8 + 3.0 * c);
+                    let k = 0.08 + 0.16 * (t * 0.6 + i as f32 * 2.0).sin().max(0.0);
+                    spot(p, 0.011, [k, k * 0.92, k * 0.7]);
+                }
+            }
             (Place::Workshop, true) => for g in room::LAMPS { spot(g - Vec3::Y * 0.03, 0.6, [0.42, 0.25, 0.10]); },
             (Place::Meadow, true) => {
                 for (i, g) in room::bulbs().enumerate() { let k = 1.0 + 0.12 * (t * 1.7 + i as f32 * 2.3).sin(); spot(g, 0.17, [0.75 * k, 0.45 * k, 0.17 * k]); spot(g, 0.60, [0.085 * k, 0.048 * k, 0.018 * k]); }

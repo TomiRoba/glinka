@@ -141,3 +141,4 @@ carve_hint=Wähle ein Relief. Zieh es dann direkt auf der Vase nach oben oder un
 tattoo_hint=Wähle ein Bild. Zieh es dann an eine beliebige Stelle der Vase.
 zone_hint=Wähle eine Farbe: Sie bedeckt nur einen Teil. Zieh ihre Ränder auf der Vase.
 l_zone=Farbe kann nur einen Teil bedecken: Fuß, Hals oder einen Gürtel. Auch mehrere sind möglich.
+guests=Arthur,Julie,Max,Amina,Rajesh,Zuri,Otto,Elsa,Jamal,Berta,Tim,Diego,Yuki,Nala,Lars,Flora,Björn,Henry,Lola,Kai,Vivien,Mila,Pierre,Leila

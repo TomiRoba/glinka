@@ -7,6 +7,7 @@
 pub mod app;
 pub mod audio;
 pub mod crowd;
+pub mod guests;
 pub mod draw;
 pub mod icons;
 pub mod lang;

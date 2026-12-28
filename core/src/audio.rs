@@ -20,6 +20,8 @@ pub enum Cue {
     Meow, Brush, Dip, Stamp, Coin, Bid(u8), Gavel, Star(u8), Win, Paper,
     /// The hall of the auction fills or empties, is astonished, claps.
     Crowd(bool), Gasp, Applause,
+    /// Somebody walks over the boards, louder or softer.
+    Step(f32),
     /// The first moment of the game.
     Hello,
 }
@@ -99,7 +101,7 @@ const SONGS: [Song; 4] = [
 
 /// Where one is, for what can be heard there.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub enum Air { #[default] Meadow, MeadowNight, Workshop, WorkshopNight }
+pub enum Air { #[default] Meadow, MeadowNight, Workshop, WorkshopNight, Hall }
 
 pub struct Audio {
     rate: f32,
@@ -202,6 +204,7 @@ impl Audio {
             Cue::Win => self.tune(Mallet, &[(0.0, 60.0), (0.0, 67.0), (0.12, 72.0), (0.24, 76.0), (0.36, 79.0), (0.55, 84.0)], 1.6, 0.24),
             Cue::Paper => { for t in [0.0, 0.05, 0.11] { let f = self.rng.range(2400.0, 4200.0); self.play(Noise, t, (f, f * 0.6), 0.01, 0.07, 0.16) } }
             Cue::Crowd(on) => { self.crowd = on; if on { self.word = 0.2; } else { self.clap = self.clap.min(0.4); } }
+            Cue::Step(v) => { self.play(Sine, 0.0, (120.0 * r, 62.0), 0.003, 0.07, 0.20 * v); self.play(Noise, 0.0, (620.0 * r, 260.0), 0.002, 0.045, 0.16 * v) }
             // Many say "ooh", each at their own height.
             Cue::Gasp => for _ in 0..7 {
                 let f = self.rng.range(150.0, 330.0);
@@ -301,6 +304,8 @@ impl Audio {
 
     /// Birds by day, an owl by night, the clock on the wall.
     fn around(&mut self, dt: f32) {
+        // Only the public is heard in the hall.
+        if self.air == Air::Hall { return }
         self.bird -= dt;
         self.clock += dt;
         let indoors = matches!(self.air, Air::Workshop | Air::WorkshopNight);
@@ -348,7 +353,7 @@ impl Audio {
             self.around(len);
             self.chatter(len);
             self.clap = (self.clap - len).max(0.0);
-            let goal = match self.air { Air::Meadow => [1.0, 1.0, 0.0], Air::MeadowNight => [0.55, 0.9, 1.0], Air::Workshop => [0.22, 0.0, 0.0], Air::WorkshopNight => [0.16, 0.0, 0.22] };
+            let goal = match self.air { Air::Meadow => [1.0, 1.0, 0.0], Air::MeadowNight => [0.55, 0.9, 1.0], Air::Workshop => [0.22, 0.0, 0.0], Air::WorkshopNight => [0.16, 0.0, 0.22], Air::Hall => [0.0; 3] };
             for (n, g) in self.near.iter_mut().zip(goal) { *n += (g - *n) * (len * 1.2).min(1.0); }
             self.beat = (self.beat + len) % 7200.0;
             let t = self.beat;

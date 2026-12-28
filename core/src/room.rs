@@ -1,11 +1,11 @@
-//! The two places to work at, a glade among spruces and the workshop, built from patches. The same patches
+//! The two places to work at, a glade among spruces and the workshop, and the hall of the auction, built from patches. The same patches
 //! are drawn by the game and lit ahead of time by `tools/bake`.
 
 use glam::{vec2, vec3, Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Mat { Tile, Plank, Trim, Plaster, Wall, Paint, Kiln, Soot, Metal, Wood, Pot(u8), Leaf(u8), Head, Window, Lamp, Fire, Ground, Bark, Rings, Moss }
+pub enum Mat { Tile, Plank, Trim, Plaster, Wall, Paint, Kiln, Soot, Metal, Wood, Pot(u8), Leaf(u8), Head, Window, Lamp, Fire, Ground, Bark, Rings, Moss, Sage, Cloth, Gold, Globe }
 
 /// Which picture gives a surface its relief.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -16,7 +16,7 @@ pub enum Skin { Tile, Plaster, Wood, Wall, Ground, Bark }
 pub enum Light { Day, Night }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Place { Meadow, Workshop }
+pub enum Place { Meadow, Workshop, Hall }
 
 impl Mat {
     pub fn albedo(self) -> Vec3 {
@@ -38,12 +38,15 @@ impl Mat {
             Mat::Bark => vec3(0.36, 0.26, 0.19),
             Mat::Rings => vec3(0.66, 0.50, 0.33),
             Mat::Moss => vec3(0.155, 0.215, 0.050),
-            Mat::Window | Mat::Lamp | Mat::Fire => vec3(0.8, 0.8, 0.78),
+            Mat::Sage => vec3(0.46, 0.56, 0.49),
+            Mat::Cloth => vec3(0.42, 0.075, 0.075),
+            Mat::Gold => vec3(0.72, 0.50, 0.20),
+            Mat::Window | Mat::Lamp | Mat::Fire | Mat::Globe => vec3(0.8, 0.8, 0.78),
         }
     }
     pub fn gloss(self) -> f32 {
         match self {
-            Mat::Tile => 0.55, Mat::Plank => 0.5, Mat::Trim => 0.95, Mat::Metal => 0.7, Mat::Pot(1 | 5 | 6) => 0.9, Mat::Pot(3) => 0.7, Mat::Pot(_) => 0.35, Mat::Leaf(_) => 0.25, Mat::Wood => 0.25,
+            Mat::Tile => 0.55, Mat::Plank => 0.5, Mat::Trim => 0.95, Mat::Metal => 0.7, Mat::Pot(1 | 5 | 6) => 0.9, Mat::Pot(3) => 0.7, Mat::Pot(_) => 0.35, Mat::Leaf(_) => 0.25, Mat::Wood => 0.25, Mat::Gold => 0.8,
             _ => 0.0,
         }
     }
@@ -67,13 +70,15 @@ impl Mat {
         match (l, self) {
             (Light::Day, Mat::Window) => vec3(9.5, 9.6, 9.0),
             (Light::Night, Mat::Window) => vec3(0.10, 0.17, 0.30),
+            (Light::Day, Mat::Globe) => vec3(29.0, 25.5, 20.5),
+            (Light::Night, Mat::Globe) => vec3(27.0, 17.5, 9.0),
             (Light::Night, Mat::Lamp) => vec3(75.0, 44.0, 20.0),
             _ => Vec3::ZERO,
         }
     }
     /// Small sources which rays would hardly ever find by accident.
     pub fn aimed(self) -> bool {
-        matches!(self, Mat::Lamp)
+        matches!(self, Mat::Lamp | Mat::Globe)
     }
 }
 
@@ -108,6 +113,16 @@ pub const LOG: [f32; 2] = [0.50, -1.72];
 /// Bulbs on a string between the trees.
 pub fn bulbs() -> impl Iterator<Item = Vec3> {
     (0..13).map(|i| { let t = (i as f32 + 0.5) / 13.0 * 2.0 - 1.0; vec3(t * 2.6, 2.06 + 0.38 * t * t, -1.57) })
+}
+/// Where the hall of the auction ends, how high it is, and its door: half the width and the height.
+pub const HALL_BACK: f32 = -4.5;
+pub const HALL_TOP: f32 = 3.9;
+pub const DOOR: [f32; 2] = [0.62, 2.95];
+/// Lights of the hall: two chandeliers, one at each side of the door, and one behind it.
+pub fn globes() -> impl Iterator<Item = (Vec3, f32)> {
+    let ring = |m: Vec3| (0..8).map(move |i| { let a = TAU * (i as f32 + 0.5) / 8.0; (m + vec3(a.sin(), 0.0, a.cos()) * 0.36, 0.052) });
+    let door = [-0.86, 0.86].map(|x| (vec3(x, 2.30, HALL_BACK + 0.13), 0.060));
+    ring(vec3(0.0, 2.68, -2.2)).chain(ring(vec3(0.0, 2.9, 1.5))).chain(door).chain([(vec3(0.0, 2.75, HALL_BACK - 1.2), 0.10)])
 }
 /// Centres of the baked reflections.
 pub const VIEW_VASE: Vec3 = Vec3::new(0.0, 1.2, 0.0);
@@ -406,9 +421,9 @@ impl Room {
 
     pub fn new(place: Place) -> Room {
         let mut r = Room { patches: Vec::new() };
-        match place { Place::Meadow => r.glade(), Place::Workshop => r.workshop() }
+        match place { Place::Meadow => r.glade(), Place::Workshop => r.workshop(), Place::Hall => r.hall() }
         let from = r.patches.len();
-        r.stand();
+        if place == Place::Hall { r.plinth() } else { r.stand() }
         r.patches[from..].iter_mut().for_each(|p| p.near = true);
         r.pack();
         r
@@ -597,6 +612,110 @@ impl Room {
         r.solid(Mat::Trim, vec3(kx - 0.07, kh, kz - kw * 0.5 - 0.07), vec3(HALF, kh + 0.1, kz + kw * 0.5 + 0.07), 34.0);
         r.solid(Mat::Trim, vec3(kx - 0.12, KILN.y - 0.09, kz - 0.56), vec3(kx + 0.02, KILN.y - 0.004, kz + 0.56), 50.0);
         r.turned(Mat::Kiln, vec3(KILN.x + 0.3, kh + 0.1, kz), &[(0.2, 0.0), (0.2, TOP - 2.05)], 16, 30.0);
+    }
+
+    /// What the vase is shown on in the hall.
+    fn plinth(&mut self) {
+        let o = Vec3::ZERO;
+        self.turned(Mat::Plank, o, &[(0.44, 0.0), (0.44, 0.07), (0.40, 0.10), (0.35, 0.13), (0.335, 0.20), (0.33, 0.62), (0.35, 0.67), (0.41, 0.71)], 48, 80.0);
+        for (r, y) in [(0.352, 0.135), (0.350, 0.655)] { self.turned(Mat::Gold, o, &[(r - 0.02, y - 0.018), (r + 0.006, y - 0.010), (r + 0.010, y), (r + 0.006, y + 0.010), (r - 0.02, y + 0.018)], 48, 50.0); }
+        self.turned(Mat::Wood, o, &[(0.41, 0.71), (0.435, 0.725), (0.440, 0.755), (0.432, 0.782), (0.415, 0.792), (0.2, 0.793)], 56, 80.0);
+        self.turned(Mat::Gold, o, &[(0.10, 0.79), (0.10, HEAD - 0.03)], 20, 40.0);
+        self.turned(Mat::Head, o, &[(0.10, HEAD - 0.034), (0.300, HEAD - 0.034), (0.310, HEAD - 0.02), (0.310, HEAD - 0.006), (0.1, HEAD - 0.004)], 32, 24.0);
+    }
+
+    /// Heavy cloth in folds from `o` upwards.
+    fn curtain(&mut self, o: Vec3, right: Vec3, w: f32, h: f32) {
+        let out = right.cross(Vec3::Y);
+        let n = 40;
+        self.grid(Mat::Cloth, n, 6, 40.0, |i, j| {
+            let (u, v) = (i as f32 / n as f32, j as f32 / 6.0);
+            // Gathered in the lower third.
+            let slim = 1.0 - 0.38 * (-((v - 0.36) / 0.22).powi(2)).exp();
+            (o + right * w * (0.5 + (u - 0.5) * slim) + Vec3::Y * h * v + out * (0.09 + 0.035 * (u * TAU * 4.5).sin()), vec2(u * w, v * h))
+        });
+    }
+
+    /// A picture of a vase in a golden frame. `o` is its middle.
+    fn painting(&mut self, o: Vec3, right: Vec3, w: f32, h: f32, colors: [u8; 3], shape: &[(f32, f32)]) {
+        let (up, out) = (Vec3::Y, right.cross(Vec3::Y));
+        let low = o - right * w * 0.5 - up * h * 0.5;
+        self.quad(Mat::Pot(colors[0]), low + out * 0.02, right * w, up * h, 50.0);
+        self.quad(Mat::Pot(colors[1]), low + out * 0.022, right * w, up * h * 0.26, 50.0);
+        let k = h * 0.62;
+        let high = shape.iter().map(|s| s.1).fold(0.0, f32::max);
+        self.grid(Mat::Pot(colors[2]), 1, shape.len() - 1, 70.0, |i, j| (low + right * (w * 0.5 + (i as f32 * 2.0 - 1.0) * shape[j].0 * k) + up * (h * 0.16 + shape[j].1 / high * k) + out * 0.025, vec2(i as f32 * 0.1, j as f32 * 0.1)));
+        let t = 0.06;
+        let mut bar = |a: Vec3, b: Vec3| self.solid(Mat::Gold, a.min(b), a.max(b), 40.0);
+        for s in [0.0, h + t] { bar(low + up * (s - t) - right * t, low + up * s + right * (w + t) + out * 0.055); }
+        for s in [0.0, w + t] { bar(low + right * (s - t), low + right * s + up * h + out * 0.055); }
+    }
+
+    /// Where vases are sold: painted walls, pictures, chandeliers, and a door for the public.
+    fn hall(&mut self) {
+        let r = self;
+        let up = Vec3::Y;
+        let (b, top) = (HALL_BACK, HALL_TOP);
+        let long = FRONT - b;
+        r.quad(Mat::Plank, vec3(-HALF, 0.0, FRONT), Vec3::X * 2.0 * HALF, Vec3::Z * -long, 34.0);
+        r.quad(Mat::Cloth, vec3(-0.55, 0.004, FRONT), Vec3::X * 1.10, Vec3::Z * -long, 20.0);
+        r.quad(Mat::Plaster, vec3(-HALF, top, b), Vec3::X * 2.0 * HALF, Vec3::Z * long, 20.0);
+        // The wall with the door, and the lit passage behind it.
+        let [half, high] = DOOR;
+        let ww = 2.4;
+        r.bay(Mat::Sage, Mat::Plaster, None, vec3(0.0, 0.0, b), Vec3::X, ww, top, (half * 2.0, high), 0.0, 0.26, 50.0);
+        for x in [-HALF, ww * 0.5] { r.quad(Mat::Sage, vec3(x, 0.0, b), Vec3::X * (HALF - ww * 0.5), up * top, 46.0); }
+        let arch: Vec<Vec3> = arch(half * 2.0 + 0.09, high + 0.045, 20).into_iter().map(|q| vec3(q.x, q.y, b + 0.02)).collect();
+        r.pipe(Mat::Gold, &arch, 0.048, 8, 40.0);
+        let (z0, z1, wide, tall) = (b - 0.25, b - 2.3, 1.05, 3.1);
+        r.quad(Mat::Plank, vec3(-wide, 0.0, z0), Vec3::X * 2.0 * wide, Vec3::Z * (z1 - z0), 20.0);
+        r.quad(Mat::Plaster, vec3(-wide, 0.0, z1), Vec3::X * 2.0 * wide, up * tall, 30.0);
+        r.quad(Mat::Plaster, vec3(-wide, tall, z1), Vec3::X * 2.0 * wide, Vec3::Z * (z0 - z1), 16.0);
+        r.quad(Mat::Plaster, vec3(-wide, 0.0, z0), Vec3::Z * (z1 - z0), up * tall, 24.0);
+        r.quad(Mat::Plaster, vec3(wide, 0.0, z1), Vec3::Z * (z0 - z1), up * tall, 24.0);
+        r.painting(vec3(0.0, 2.0, z1), Vec3::X, 0.62, 0.80, [2, 7, 5], TALL);
+        // Windows on the left with curtains.
+        let step = WINDOWS[1] - WINDOWS[0];
+        let [mid, w, h] = WINDOW;
+        for z in WINDOWS {
+            let o = vec3(-HALF, 0.0, z);
+            r.bay(Mat::Sage, Mat::Plaster, Some(Mat::Window), o, -Vec3::Z, step, top, (w * 2.0, h * 2.0), mid - h, 0.28, 34.0);
+            r.frame(o, -Vec3::Z, w * 2.0, mid - h, h * 2.0);
+            for s in [-1.0, 1.0] { r.curtain(vec3(-HALF, 0.05, z + s * 0.80 + 0.24), -Vec3::Z, 0.48, 3.05); }
+            r.pipe(Mat::Gold, &[vec3(-HALF + 0.09, 3.10, z - 1.12), vec3(-HALF + 0.09, 3.10, z), vec3(-HALF + 0.09, 3.10, z + 1.12)], 0.022, 6, 30.0);
+        }
+        let (a, e) = (WINDOWS[0] - step * 0.5, WINDOWS[1] + step * 0.5);
+        r.quad(Mat::Sage, vec3(-HALF, 0.0, a), Vec3::Z * (b - a), up * top, 34.0);
+        r.quad(Mat::Sage, vec3(-HALF, 0.0, FRONT), Vec3::Z * (e - FRONT), up * top, 20.0);
+        r.quad(Mat::Sage, vec3(HALF, 0.0, b), Vec3::Z * long, up * top, 32.0);
+        r.quad(Mat::Sage, vec3(HALF, 0.0, FRONT), Vec3::X * -2.0 * HALF, up * top, 14.0);
+        // Panels below, a cornice above.
+        for s in [-1.0f32, 1.0] {
+            let (x0, x1) = (half + 0.10, HALF);
+            let (lo, hi) = (x0.min(x1) * s, x0.max(x1) * s);
+            r.solid(Mat::Wood, vec3(lo.min(hi), 0.0, b), vec3(lo.max(hi), 1.12, b + 0.035), 30.0);
+            r.solid(Mat::Wood, vec3(lo.min(hi), 1.12, b), vec3(lo.max(hi), 1.17, b + 0.07), 34.0);
+        }
+        r.solid(Mat::Wood, vec3(HALF - 0.035, 0.0, b), vec3(HALF, 1.12, FRONT), 24.0);
+        r.solid(Mat::Wood, vec3(HALF - 0.07, 1.12, b), vec3(HALF, 1.17, FRONT), 26.0);
+        r.solid(Mat::Plaster, vec3(-HALF, top - 0.24, b), vec3(HALF, top, b + 0.14), 26.0);
+        r.solid(Mat::Plaster, vec3(HALF - 0.14, top - 0.24, b), vec3(HALF, top, FRONT), 20.0);
+        r.solid(Mat::Plaster, vec3(-HALF, top - 0.24, b), vec3(-HALF + 0.14, top, FRONT), 20.0);
+        // What was sold here before.
+        for (x, y, w, h, c, s) in [(-1.42, 2.72, 0.66, 0.90, [2, 7, 0], URN), (1.42, 2.72, 0.66, 0.90, [6, 2, 3], JUG), (-2.55, 2.40, 0.90, 1.15, [7, 4, 1], TALL), (2.55, 2.40, 0.90, 1.15, [2, 3, 5], BOWL)] { r.painting(vec3(x, y, b), Vec3::X, w, h, c, s); }
+        for (z, c, s) in [(-3.2, [6, 7, 0], JUG), (-1.6, [2, 0, 1], URN), (0.2, [7, 5, 2], TALL)] { r.painting(vec3(HALF, 2.3, z), Vec3::Z, 0.85, 1.05, c, s); }
+        // Lights.
+        for (m, k) in [(vec3(0.0, 2.68, -2.2), 1.0), (vec3(0.0, 2.9, 1.5), 1.0)] {
+            r.pipe(Mat::Gold, &[m + up * 0.02, m + up * 0.5, vec3(m.x, top, m.z)], 0.014, 6, 24.0);
+            let ring: Vec<Vec3> = (0..=24).map(|i| { let a = TAU * (i % 24) as f32 / 24.0; m + vec3(a.sin(), 0.0, a.cos()) * 0.36 * k - up * 0.07 }).collect();
+            r.pipe(Mat::Gold, &ring, 0.016, 6, 30.0);
+            for i in 0..4 { let a = TAU * (i as f32 + 0.5) / 4.0; r.pipe(Mat::Gold, &[m + up * 0.20, m + vec3(a.sin(), 0.0, a.cos()) * 0.20 + up * 0.10, m + vec3(a.sin(), 0.0, a.cos()) * 0.36 - up * 0.06], 0.009, 5, 24.0); }
+        }
+        for x in [-0.86, 0.86] { r.turned(Mat::Gold, vec3(x, 2.12, b + 0.13), &[(0.0, 0.0), (0.03, 0.03), (0.02, 0.07), (0.05, 0.11), (0.05, 0.125), (0.0, 0.125)], 10, 34.0); }
+        for (g, q) in globes() {
+            let ball: Vec<_> = (0..=6).map(|k| { let a = PI * k as f32 / 6.0; (q * a.sin(), -q * a.cos()) }).collect();
+            r.turned(Mat::Globe, g, &ball, 12, 24.0);
+        }
     }
 
     /// Shelves of patches, tallest first.

@@ -3,7 +3,7 @@
 <p align="center">A quiet game about clay, for Android and Windows. Free, open source, no ads, works offline.</p>
 <p align="center"><img src="docs/screens.webp" alt="Main screen, an order, the potter's wheel, baking, painting and the auction"></p>
 
-You are a sculptor. Your wheel stands in the middle of a spruce forest, or in a workshop with whitewashed walls if you prefer. Customers come with little stories and a vase in mind. Spin the clay, give it its form, bake it, and then colour it, layer by layer, with patterns and tattoos. Buy new ones with what you earn. No orders? Make whatever you like and sell it at the auction.
+You are a sculptor. Your wheel stands in the middle of a spruce forest, or in a workshop with whitewashed walls if you prefer. Customers come with little stories and a vase in mind. Spin the clay, give it its form, bake it, and then colour it, layer by layer, with patterns and tattoos. Buy new ones with what you earn. No orders? Make whatever you like and take it to the auction hall, where other people come in and bid every time.
 
 * Any shape: 16 ready forms or your own profile, up to 12 sides, twist, dents by hand, 16 carvings, handles, feet and rims
 * 28 colours in every tone, for the whole vase or only a part of it, 18 patterns, 24 tattoos, 7 glazes, and a brush
@@ -18,7 +18,7 @@ You are a sculptor. Your wheel stands in the middle of a spruce forest, or in a 
 
 ## По-русски
 
-Ты скульптор, и твой гончарный круг стоит в самой чаще елового леса. Любишь стены — в настройках есть мастерская. Заказчики приносят истории и просят вазы: раскрути глину, дай ей форму, испеки, а потом раскрась по слоям, добавь узоры и татуировки. На заработанное покупай новые. Нет заказов — лепи что хочется и продавай на аукционе.
+Ты скульптор, и твой гончарный круг стоит в самой чаще елового леса. Любишь стены — в настройках есть мастерская. Заказчики приносят истории и просят вазы: раскрути глину, дай ей форму, испеки, а потом раскрась по слоям, добавь узоры и татуировки. На заработанное покупай новые. Нет заказов — лепи что хочется и неси в зал аукциона: каждый раз туда приходят и торгуются другие люди.
 
 ## How it is made
 
@@ -29,7 +29,7 @@ Rust and OpenGL ES 2.0, without an engine. The whole Android package is about 8 
 | `core` | the game: clay, painting, orders, interface, sound, drawing |
 | `desktop` | window, sound output, saving and updates on computers |
 | `android` | a thin Java shell and the JNI bindings |
-| `tools/bake` | paints the forest and computes the light of both places, by day and by night |
+| `tools/bake` | paints the forest and computes the light of both places and of the auction hall, by day and by night |
 
 The light is baked, so it costs next to nothing on a phone; on slow ones the game turns reflections off and lowers the resolution by itself.
 

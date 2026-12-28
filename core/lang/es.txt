@@ -141,3 +141,4 @@ carve_hint=Elige un tallado. Luego arrástralo arriba o abajo sobre el jarrón.
 tattoo_hint=Elige un dibujo. Luego arrástralo a cualquier lugar del jarrón.
 zone_hint=Elige un color: cubre solo una parte. Arrastra sus bordes sobre el jarrón.
 l_zone=El color puede cubrir solo una parte: el pie, el cuello o una franja. Puedes tener varias.
+guests=Arturo,Julia,Max,Amina,Rajesh,Zuri,Otto,Elsa,Jamal,Berta,Tim,Diego,Yuki,Nala,Lars,Flora,Björn,Henry,Lola,Kai,Vivien,Mila,Pierre,Leila
