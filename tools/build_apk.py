@@ -60,6 +60,9 @@ def build_native(ndk, abis, lib_dir):
         env[key + "_LINKER"] = str(host / f"{clang}{MIN_SDK}-clang{'.cmd' if WINDOWS else ''}")
         # 16 KB pages are required by new devices.
         env[key + "_RUSTFLAGS"] = "-Clink-arg=-Wl,-z,max-page-size=16384 -Clink-arg=-Wl,--no-undefined"
+        # Messages of panics name source files; the folder of whoever builds this is nobody's business.
+        if " " not in str(Path.home()):
+            env[key + "_RUSTFLAGS"] += f" --remap-path-prefix={Path.home()}=home"
     r = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, encoding="utf-8")
     if r.returncode:
         sys.exit("cargo failed")
