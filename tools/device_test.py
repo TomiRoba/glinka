@@ -148,10 +148,13 @@ def play(d, _):
         d.tap(x * k, d.h - up * k)
         time.sleep(wait)
 
+    def stored(key):
+        found = re.search(rf"(?:^|\n|&#10;){key}=(\d+)", shell(f"cat /data/data/{APP}/shared_prefs/game.xml", check=False))
+        return found and int(found[1])
+
     def stage():
         """What the game has stored: nothing, or 0 shaping, 1 baking, 2 painting."""
-        found = re.search(r"(?:^|\n|&#10;)work=(\d)", shell(f"cat /data/data/{APP}/shared_prefs/game.xml", check=False))
-        return found and int(found[1])
+        return stored("work")
 
     def reach(wanted, seconds, act=lambda: None):
         """Emulators without a graphics card draw a few pictures a second, so nothing here relies on the clock."""
@@ -185,6 +188,16 @@ def play(d, _):
     # The first tool, in case one touch too many chose another.
     tap(left + 35, 52)
     d.shot("3-lesson")
+    # "Next" in the bubble of the first lesson. Its height depends on the text.
+    for down in range(140, 230, 10):
+        d.tap((right - 62) * k, down * k)
+        time.sleep(3)
+        if (stored("lesson") or 0) & 1:
+            break
+    else:
+        d.shot("failed")
+        sys.exit("The first lesson can not be closed")
+    d.shot("3-second-lesson")
     for up in (330, 400):
         shell(f"input swipe {d.w * .72:.0f} {d.h - up * k:.0f} {d.w * .82:.0f} {d.h - up * k:.0f} 500")
         time.sleep(1.5)

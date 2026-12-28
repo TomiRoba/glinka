@@ -118,6 +118,8 @@ pub struct App {
     scale: f32,
     pub paused: bool,
     lesson_time: f32,
+    /// The bubble of the lesson: next, skip and all of it.
+    bubble: Option<[Rect; 3]>,
     worked: f32,
 }
 
@@ -155,7 +157,7 @@ impl App {
             shown: Vase::lump(), look: Look::DONE, remesh: true, repaint: true, recut: true, cut_wait: 0.0, rewish: true, angle: 0.4, spin: 0.35,
             lift: Spring { x: 0.0, v: 0.0 }, squash: Spring { x: 0.0, v: 0.0 }, camera: [Spring { x: 0.0, v: 0.0 }; 7], tool: Tool::Wheel, hold: Hold::None, undo: Vec::new(),
             size_of: 0.4, pull_out: true, part: 0, layer_of_color: 0, band: None, ready_forms: true, hue: Hue::new(2), brush: 0.3, repeat: 1, soft: 1.0, kiln: 0.0, turns: 0.1, hurry: 1.0, cat: None, order_at: 0, auction: None, score: None, sold: None, shop: 0,
-            coins, reveal: None, flip: None, open: None, check: None, update: Update::None, store: 0.0, window: 0.0, longest: 0.0, warm: false, frames: 0, drawn: 0, scale: 1.0, paused: false, lesson_time: 0.0, worked: 0.0,
+            coins, reveal: None, flip: None, open: None, check: None, update: Update::None, store: 0.0, window: 0.0, longest: 0.0, warm: false, frames: 0, drawn: 0, scale: 1.0, paused: false, lesson_time: 0.0, bubble: None, worked: 0.0,
         };
         a.show_home();
         let c = a.goal();
@@ -644,6 +646,7 @@ impl App {
         if self.save.lesson >> k & 1 == 0 {
             self.save.lesson |= 1 << k;
             self.lesson_time = 0.0;
+            self.store = 9.0;
         }
     }
     /// The lesson which fits what is on the screen.
@@ -814,6 +817,11 @@ impl App {
     // Interface --------------------------------------------------------------
 
     fn interface(&mut self, g: &mut Gfx) {
+        // The bubble is drawn over everything, so it also takes the finger before the clay below.
+        if let Some([next, skip, all]) = self.bubble.take() {
+            self.ui.live = self.reveal.is_none();
+            for (n, r) in [("teach", next), ("noteach", skip), ("bubble", all)] { self.ui.grab(id(n), r); }
+        }
         self.ui.live = self.sheet == Sheet::None && self.reveal.is_none();
         match self.screen {
             Screen::Intro => {}
@@ -929,10 +937,12 @@ impl App {
         self.ui.icon(icon, b.mid(), 36.0, [t.on_accent, t.on_main, t.on_main][n as usize % 3]);
         let s = self.lang.t(["pro1", "pro2", "pro3"][n as usize % 3]);
         self.ui.paragraph(&g.gl, s, rect(x + 22.0, r.y + 42.0, w - 44.0, 0.0), 16.5, Face::Text, Align::Left, t.ink);
+        let mut dot = x + 24.0;
         for i in 0..3 {
             let on = self.ui.spring(id("dot") ^ i << 8, if i == n as u64 { 1.0 } else { 0.0 }, BOUNCY);
             let c = mix(t.key, t.accent, on.clamp(0.0, 1.0));
-            self.ui.slab(rect(x + 24.0 + i as f32 * 20.0, r.y + h - 40.0, 12.0 + 6.0 * on, 12.0), 6.0, c);
+            self.ui.slab(rect(dot, r.y + h - 40.0, 12.0 + 6.0 * on, 12.0), 6.0, c);
+            dot += 20.0 + 6.0 * on;
         }
         let label = self.lang.t(if n == 2 { "start" } else { "next" });
         if self.ui.button(&g.gl, id("story"), rect(x + w - 172.0, r.y + h - 62.0, 154.0, 48.0), None, label, t.main, t.on_main) {
@@ -2131,10 +2141,10 @@ impl App {
         self.ui.slab(b, 18.0, t.accent);
         self.ui.paragraph(&g.gl, s, rect(b.x + 14.0, b.y + 12.0, b.w - 28.0, 0.0), 14.5, Face::Text, Align::Left, t.on_accent);
         let next = rect(b.x + b.w - 112.0, b.y + b.h - 44.0, 100.0, 34.0);
-        // The finger may lie over the vase, so the bubble asks first.
         let done = self.ui.button(&g.gl, id("teach"), next, None, self.lang.t("next"), t.on_accent, t.accent);
         let skip = rect(b.x + 6.0, b.y + b.h - 44.0, 96.0, 34.0);
         let (_, stop) = self.ui.press(id("noteach"), skip);
+        if k > 0.5 { self.bubble = Some([next, skip, b]); }
         self.ui.label(&g.gl, self.lang.t("skip"), b.x + 16.0, skip.mid()[1], 13.5, 90.0, Face::Text, Align::Left, fade(t.on_accent, 0.75));
         self.ui.shift = [0.0; 2];
         let beat = (time * 0.7).fract();
@@ -2147,7 +2157,7 @@ impl App {
         self.ui.icon_turned(Icon::Finger, p, 46.0, -0.25, t.gold);
         self.ui.alpha = 1.0;
         if done { self.learn(l); }
-        if stop { self.save.lesson = (1 << LESSONS.len()) - 1; }
+        if stop { self.save.lesson = (1 << LESSONS.len()) - 1; self.store = 9.0; }
     }
 
     // Picture ------------------------------------------------------------------
