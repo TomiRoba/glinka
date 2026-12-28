@@ -72,6 +72,9 @@ pub struct App {
     remesh: bool,
     repaint: bool,
     rewish: bool,
+    /// What is looked at in the shop before it is bought (kind, number, price), and the vase which wears it.
+    trying: Option<(usize, u8, u32)>,
+    tried: Option<((usize, u8, u32), Vase)>,
     angle: f32,
     spin: f32,
     recut: bool,
@@ -151,6 +154,30 @@ fn hue_color(h: Hue) -> Color {
     [c[0], c[1], c[2], 1.0]
 }
 
+/// A vase with one thing from the shop on it: the one in work, or a plain one.
+fn wearing(own: Option<Vase>, kind: usize, i: u8) -> Vase {
+    let plain = own.is_none();
+    let mut v = own.unwrap_or_else(|| { let mut v = Vase::lump(); v.form(1); v });
+    // Bare clay shows neither glaze nor colour well.
+    let base = *v.coat.base.get_or_insert(Hue::new(if kind == 2 { 1 } else { 0 }));
+    let hue = [1u8, 2, 4, 0, 3].map(Hue::new).into_iter().max_by(|a, b| a.distance(base).total_cmp(&b.distance(base))).unwrap_or(base);
+    match kind {
+        0 => {
+            (v.coat.base, v.coat.fade) = (Some(Hue::new(i)), None);
+            v.coat.layers.retain(|l| !l.zone());
+        }
+        1 => v.coat.layers.push(Layer::Band { pattern: i, hue, at: 0.55, width: if i < 2 { 0.10 } else { 0.18 }, count: 12 }),
+        2 => v.coat.finish = i,
+        7 => v.coat.layers.push(Layer::Tattoo { kind: i, hue, at: [0.0, 0.52], size: 0.40, turn: 0.0, times: 1 }),
+        8 => v.carve.push(Carve { kind: i, at: 0.55, width: 0.34, count: 14, depth: 1.0 }),
+        k => {
+            v.parts[k - 3] = i;
+            if plain { v.coat.accent = Some(hue); }
+        }
+    }
+    v
+}
+
 impl App {
     pub fn new(locale: &str, save: &str, seed: u64) -> App {
         let mut save = Save::read(save, LANGS[Lang::find(locale)].0);
@@ -169,7 +196,7 @@ impl App {
         let coins = save.coins as f32;
         let mut a = App {
             stored: save.text(), save, ui, lang, gfx: None, size: (1, 1), rng, screen: Screen::Intro, sheet: Sheet::None, last_sheet: Sheet::None, since: 0.0,
-            shown: Vase::lump(), look: Look::DONE, remesh: true, repaint: true, recut: true, cut_wait: 0.0, rewish: true, angle: 0.4, spin: 0.35,
+            shown: Vase::lump(), look: Look::DONE, remesh: true, repaint: true, recut: true, cut_wait: 0.0, rewish: true, trying: None, tried: None, angle: 0.4, spin: 0.35,
             lift: Spring { x: 0.0, v: 0.0 }, squash: Spring { x: 0.0, v: 0.0 }, camera: [Spring { x: 0.0, v: 0.0 }; 7], tool: Tool::Wheel, hold: Hold::None, undo: Vec::new(),
             size_of: 0.4, pull_out: true, part: 0, layer_of_color: 0, band: None, ready_forms: true, hue: Hue::new(2), brush: 0.3, repeat: 1, soft: 1.0, kiln: 0.0, turns: 0.1, hurry: 1.0, cat: None, guests: [0; PEOPLE], gone: false, last: Vec::new(), draw_lots: seed ^ 0x6E57, order_at: 0, auction: None, score: None, sold: None, shop: 0,
             coins, reveal: None, flip: None, open: None, check: None, update: Update::None, store: 0.0, window: 0.0, longest: 0.0, warm: false, frames: 0, drawn: 0, scale: 1.0, paused: false, lesson_time: 0.0, full: false, cheered: false, bubble: None, worked: 0.0,
@@ -247,6 +274,7 @@ impl App {
     pub fn back(&mut self) -> bool {
         match (self.sheet, self.screen) {
             (Sheet::Languages, _) => self.sheet(Sheet::Settings),
+            (Sheet::Shop, _) if self.trying.is_some() => self.put_back(),
             (s, _) if s != Sheet::None => self.sheet(Sheet::None),
             (_, Screen::Work) if self.stage() == Some(Stage::Bake) => {}
             (_, Screen::Orders | Screen::Work) => self.go(Screen::Home),
@@ -276,6 +304,7 @@ impl App {
         if s != Sheet::None { self.last_sheet = s; }
         self.ui.cue(if s == Sheet::None { Cue::Close } else { Cue::Open });
         self.sheet = s;
+        self.trying = None;
         self.lesson_time = 0.0;
     }
 
@@ -2041,7 +2070,11 @@ impl App {
     fn sheets(&mut self, g: &mut Gfx) {
         let open = self.sheet != Sheet::None;
         let k = self.ui.spring(id("sheet"), if open { 1.0 } else { 0.0 }, (300.0, 27.0));
-        if k < 0.004 && !open { return }
+        if k < 0.004 && !open {
+            // Also when the shop was pulled away with a card in it.
+            if self.tried.take().is_some() { self.rewish = true; }
+            return;
+        }
         self.ui.live = open && self.reveal.is_none();
         let t = self.ui.theme;
         let full = rect(0.0, 0.0, self.ui.w, self.ui.h);
@@ -2190,6 +2223,15 @@ impl App {
     }
 
     fn shop(&mut self, g: &mut Gfx, r: Rect) {
+        let live = self.ui.live;
+        self.ui.live = live && self.trying.is_none();
+        self.goods(g, r);
+        self.ui.live = live && self.trying.is_some();
+        self.offer(g, r);
+        self.ui.live = live;
+    }
+
+    fn goods(&mut self, g: &mut Gfx, r: Rect) {
         let t = self.ui.theme;
         self.ui.label(&g.gl, self.lang.t(SHELVES[self.shop.min(5)].1), r.x, r.y + 21.0, 27.0, r.w - 170.0, Face::Head, Align::Left, t.ink);
         if self.ui.key(id("close"), rect(r.x + r.w - 42.0, r.y, 42.0, 42.0), Icon::Close, t.key, t.ink) { self.learn("l_shop"); return self.sheet(Sheet::None) }
@@ -2226,45 +2268,136 @@ impl App {
             let own = self.owns(kind, i);
             let name = id("good") ^ ((kind as u64) << 16 | (i as u64 + 1) << 8);
             let (p, click) = self.ui.press(name, q);
-            let shake = self.ui.spring(name ^ 0x77, 0.0, (900.0, 12.0));
-            let k = q.scale(1.0 - 0.05 * p).moved(shake, 0.0);
+            let k = q.scale(1.0 - 0.05 * p);
             self.ui.slab(k, 24.0, if own { mix(t.panel, t.key, 0.5) } else { t.key });
             let pic = rect(k.x + k.w * 0.18, k.y + 10.0, k.w * 0.64, k.w * 0.64);
-            match kind {
-                0 => { self.ui.shadow(pic, pic.w * 0.5, 8.0, 0.25); self.ui.slab(pic, pic.w * 0.5, hue_color(Hue::new(i))); }
-                1 => self.ui.pattern(i, pic.grow(5.0), t.ink),
-                2 => self.ui.icon([Icon::Ball, Icon::Drop, Icon::Sparkle, Icon::Pattern, Icon::Coin, Icon::Moon, Icon::Star][i as usize], pic.mid(), pic.w * 0.85, t.accent),
-                7 => self.ui.tattoo(i, pic.grow(6.0), t.ink),
-                8 => self.ui.relief(i, pic.grow(4.0), t.ink),
-                _ => self.thumb(g, pic.grow(9.0), kind - 3, i),
-            }
+            self.ware(g, kind, i, pic);
             if kind == 2 { self.ui.label(&g.gl, self.lang.t(FINISH[i as usize]), k.mid()[0], k.y + k.w * 0.80, 13.0, k.w - 12.0, Face::Head, Align::Center, t.ink); }
             let y = k.y + k.h - 20.0;
+            self.ui.icon(Icon::Eye, [k.x + k.w - 19.0, y], 21.0, t.soft);
             if own {
                 self.ui.icon(Icon::Check, [k.mid()[0], y], 20.0, t.accent);
             } else {
                 let s = cost.to_string();
                 let sw = self.ui.width(&s, 16.0, Face::Head);
                 let c = if self.save.coins >= cost { t.ink } else { t.soft };
-                self.ui.icon(Icon::Coin, [k.mid()[0] - sw * 0.5 - 4.0, y], 20.0, t.gold);
-                self.ui.text(&g.gl, &s, k.mid()[0] + 9.0, y, 16.0, Face::Head, Align::Center, c);
+                self.ui.icon(Icon::Coin, [k.mid()[0] - sw * 0.5 - 14.0, y], 20.0, t.gold);
+                self.ui.text(&g.gl, &s, k.mid()[0] - 1.0, y, 16.0, Face::Head, Align::Center, c);
             }
-            if click && !own {
-                if self.save.coins >= cost {
-                    self.save.coins -= cost;
-                    match kind { 0 => self.save.pigments.push(i), 1 => self.save.patterns.push(i), 2 => self.save.finishes.push(i), 7 => self.save.tattoos.push(i), 8 => self.save.carves.push(i), k => self.save.parts[k - 3].push(i) }
-                    self.ui.cue(Cue::Coin);
-                    self.ui.cue(Cue::Pop);
-                    self.store = 9.0;
-                    if kind == 0 { self.hue = Hue::new(i); }
-                } else {
-                    self.ui.cue(Cue::Refuse);
-                    self.ui.kick(name ^ 0x77, 260.0);
-                }
-            }
+            if click { self.try_on(kind, i, cost); }
         }
         self.ui.alpha = alpha;
         self.ui.unclip();
+    }
+
+    /// The picture of something in the shop.
+    fn ware(&mut self, g: &mut Gfx, kind: usize, i: u8, pic: Rect) {
+        let t = self.ui.theme;
+        match kind {
+            0 => { self.ui.shadow(pic, pic.w * 0.5, 8.0, 0.25); self.ui.slab(pic, pic.w * 0.5, hue_color(Hue::new(i))); }
+            1 => self.ui.pattern(i, pic.grow(5.0), t.ink),
+            2 => self.ui.icon([Icon::Ball, Icon::Drop, Icon::Sparkle, Icon::Pattern, Icon::Coin, Icon::Moon, Icon::Star][i as usize], pic.mid(), pic.w * 0.85, t.accent),
+            7 => self.ui.tattoo(i, pic.grow(6.0), t.ink),
+            8 => self.ui.relief(i, pic.grow(4.0), t.ink),
+            _ => self.thumb(g, pic.grow(9.0), kind - 3, i),
+        }
+    }
+
+    /// Shows a thing on the vase and asks whether to buy it.
+    fn try_on(&mut self, kind: usize, i: u8, cost: u32) {
+        let own = self.save.work.as_ref().map(|w| w.vase.clone());
+        self.trying = Some((kind, i, cost));
+        self.tried = Some(((kind, i, cost), wearing(own, kind, i)));
+        self.rewish = true;
+        self.ui.cue(Cue::Open);
+    }
+
+    fn put_back(&mut self) {
+        self.trying = None;
+        self.ui.cue(Cue::Close);
+    }
+
+    /// The card over the shop with the vase, the price and the question.
+    fn offer(&mut self, g: &mut Gfx, r: Rect) {
+        let k = self.ui.spring(id("offer"), if self.trying.is_some() { 1.0 } else { 0.0 }, (320.0, 27.0));
+        if k < 0.004 && self.trying.is_none() {
+            // The picture belongs to the wish again.
+            if self.tried.take().is_some() { self.rewish = true; }
+            return;
+        }
+        let Some((kind, i, cost)) = self.tried.as_ref().map(|t| t.0) else { return };
+        let t = self.ui.theme;
+        let own = self.owns(kind, i);
+        let rich = self.save.coins >= cost;
+        let (alpha, shift) = (self.ui.alpha, self.ui.shift);
+        let e = k.clamp(0.0, 1.0);
+        self.ui.flat(rect(0.0, -200.0, self.ui.w, self.ui.h + 260.0), 0.0, [0.05, 0.05, 0.04, 0.50 * e]);
+        self.ui.alpha = alpha * e;
+        self.ui.shift = [shift[0], shift[1] + 60.0 * (1.0 - k)];
+        let w = r.w.min(380.0);
+        let h = (r.h - 24.0).min(520.0);
+        let c = rect(r.mid()[0] - w * 0.5, r.y + (r.h - h) * 0.5 - 8.0, w, h);
+        self.ui.shadow(c, 32.0, 30.0, 0.4);
+        self.ui.slab(c, 32.0, t.panel);
+        // The vase on its own field, the thing itself in the corner.
+        let field = rect(c.x + 12.0, c.y + 12.0, w - 24.0, h - 186.0);
+        self.ui.slab(field, 24.0, t.key);
+        if let Some(p) = &g.card {
+            let ih = field.h - 40.0;
+            self.ui.image(p.t, rect(field.mid()[0] - ih * 0.41, field.y + 4.0, ih * 0.82, ih), [0.0, 0.0, 1.0, 1.0]);
+        }
+        let chip = rect(field.x + 10.0, field.y + 10.0, 54.0, 54.0);
+        self.ui.slab(chip, 17.0, t.panel);
+        self.ware(g, kind, i, rect(chip.x + 12.0, chip.y + 12.0, 30.0, 30.0));
+        let s = self.lang.t("on_vase");
+        let sw = self.ui.width(s, 14.0, Face::Text).min(field.w - 60.0);
+        let y = field.y + field.h - 20.0;
+        self.ui.icon(Icon::Eye, [field.mid()[0] - sw * 0.5 - 4.0, y], 20.0, t.soft);
+        self.ui.label(&g.gl, s, field.mid()[0] - sw * 0.5 + 12.0, y, 14.0, field.w - 60.0, Face::Text, Align::Left, t.soft);
+        let y = field.y + field.h;
+        let keys = rect(c.x + 14.0, c.y + h - 74.0, w - 28.0, 60.0);
+        let what = self.lang.t(match kind { 2 => FINISH[i as usize], 3..=6 => PART[kind - 3], 0 => "color", 1 => "pattern", 7 => "tattoo", _ => "carve" });
+        if own {
+            self.ui.label(&g.gl, what, c.mid()[0], y + 34.0, 21.0, w - 40.0, Face::Head, Align::Center, t.ink);
+            self.ui.icon(Icon::Check, [c.mid()[0], y + 66.0], 24.0, t.accent);
+            if self.ui.button(&g.gl, id("offerok"), keys, None, self.lang.t("close"), t.key, t.ink) { self.put_back(); }
+        } else {
+            self.ui.label(&g.gl, self.lang.t("buy_ask"), c.mid()[0], y + 30.0, 21.0, w - 40.0, Face::Head, Align::Center, t.ink);
+            let s = cost.to_string();
+            let m = c.mid()[0];
+            let pw = self.ui.width(&s, 22.0, Face::Head);
+            let note = if rich { format!("{} {}", self.lang.t("left"), self.save.coins - cost) } else { self.lang.t("poor").to_owned() };
+            let nw = self.ui.width(&note, 14.0, Face::Text).min(w - 130.0);
+            let shake = self.ui.spring(id("offerno"), 0.0, (900.0, 12.0));
+            let x = m - (30.0 + pw + 14.0 + nw) * 0.5 + shake;
+            self.ui.icon(Icon::Coin, [x + 12.0, y + 66.0], 26.0, t.gold);
+            self.ui.text(&g.gl, &s, x + 30.0, y + 66.0, 22.0, Face::Head, Align::Left, t.ink);
+            self.ui.label(&g.gl, &note, x + 44.0 + pw, y + 66.0, 14.0, w - 130.0, Face::Text, Align::Left, if rich { t.soft } else { t.main });
+            let bw = (keys.w - 10.0) * 0.5;
+            if self.ui.button(&g.gl, id("offerno"), rect(keys.x, keys.y, bw, keys.h), None, self.lang.t("cancel"), t.key, t.ink) { self.put_back(); }
+            let (back, ink) = if rich { (t.main, t.on_main) } else { (mix(t.key, t.panel, 0.4), t.soft) };
+            if self.ui.button(&g.gl, id("offeryes"), rect(keys.x + bw + 10.0, keys.y, bw, keys.h), None, self.lang.t("buy"), back, ink) && self.trying.is_some() { self.purchase(kind, i, cost); }
+        }
+        // Beside the card one goes back to the shelves.
+        self.ui.grab(id("offerbody"), c);
+        if self.ui.grab(id("offerout"), rect(0.0, 0.0, self.ui.w, self.ui.h)) && self.ui.p.released && self.trying.is_some() { self.put_back(); }
+        (self.ui.alpha, self.ui.shift) = (alpha, shift);
+    }
+
+    fn purchase(&mut self, kind: usize, i: u8, cost: u32) {
+        if self.owns(kind, i) { return }
+        if self.save.coins < cost {
+            self.ui.cue(Cue::Refuse);
+            self.ui.kick(id("offerno"), 260.0);
+            return;
+        }
+        self.save.coins -= cost;
+        match kind { 0 => self.save.pigments.push(i), 1 => self.save.patterns.push(i), 2 => self.save.finishes.push(i), 7 => self.save.tattoos.push(i), 8 => self.save.carves.push(i), k => self.save.parts[k - 3].push(i) }
+        self.ui.cue(Cue::Coin);
+        self.ui.cue(Cue::Pop);
+        self.store = 9.0;
+        if kind == 0 { self.hue = Hue::new(i); }
+        self.trying = None;
     }
 
     fn owns(&self, kind: usize, i: u8) -> bool {
@@ -2344,7 +2477,7 @@ impl App {
             self.cut_wait = if g.scene.good { 0.03 } else { 0.12 };
         }
         (self.remesh, self.repaint) = (false, false);
-        let wish = if self.screen == Screen::Work { self.save.work.as_ref().and_then(|w| w.order.as_ref()).map(|o| o.vase.clone()) } else { None };
+        let wish = if let Some((_, v)) = &self.tried { Some(v.clone()) } else if self.screen == Screen::Work { self.save.work.as_ref().and_then(|w| w.order.as_ref()).map(|o| o.vase.clone()) } else { None };
         if let Some(v) = &wish {
             if self.rewish {
                 g.wish.dress(&g.gl, v);
@@ -2388,10 +2521,12 @@ impl App {
             g.gl.clear_color(0.0, 0.0, 0.0, 0.0);
             g.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
+        // A tattoo sits on one side, so that stays in view.
+        let angle = if matches!(self.tried, Some(((7, ..), _))) { 0.75 * (self.ui.time * 0.9).sin() } else { self.ui.time * 0.5 };
         let mid = room::TABLE + (v.foot() + v.height) * 0.5;
         let far = 1.75 * ((v.foot() + v.height) / 0.62).max(0.8);
         let view = View { eye: vec3(0.0, mid + 0.22, far), at: vec3(0.0, mid + 0.01, 0.0), fov: 0.42, aspect: 0.82, shift: [0.0; 2] };
-        g.scene.vase(&g.gl, &view, &mut g.wish, v, &Look::DONE, turn(vec3(0.0, room::TABLE, 0.0), self.ui.time * 0.5), [1.0; 2], 0.0);
+        g.scene.vase(&g.gl, &view, &mut g.wish, v, &Look::DONE, turn(vec3(0.0, room::TABLE, 0.0), angle), [1.0; 2], 0.0);
         c.smooth(&g.gl);
     }
 
@@ -2455,7 +2590,7 @@ impl App {
             "home" => { self.save.done += extra.chars().find_map(|c| c.to_digit(10)).unwrap_or(0); self.go(Screen::Home) }
             "orders" => self.go(Screen::Orders),
             "empty" => { self.save.orders.clear(); self.save.wait = 90.0; self.go(Screen::Orders); }
-            "shop" => { self.go(Screen::Home); self.shop = extra.chars().find_map(|c| c.to_digit(10)).unwrap_or(0) as usize; self.sheet(Sheet::Shop); }
+            "shop" => { self.go(Screen::Home); self.shop = extra.chars().find_map(|c| c.to_digit(10)).unwrap_or(0) as usize; self.sheet(Sheet::Shop); if extra.contains("try") { let (k, i, c) = [(0, 13, 45), (1, 7, 54), (7, 9, 67), (2, 5, 160), (8, 6, 86), (3, 2, 77)][self.shop.min(5)]; self.try_on(k, i, c); } }
             "settings" => { self.go(Screen::Home); self.sheet(Sheet::Settings); }
             "languages" => { self.go(Screen::Home); self.sheet(Sheet::Languages); }
             "leave" => { self.go(Screen::Home); self.sheet(Sheet::Leave); }
@@ -2463,6 +2598,7 @@ impl App {
                 self.begin(if what == "auction" { None } else { order.clone() });
                 let i = extra.chars().find_map(|c| c.to_digit(10)).unwrap_or(0) as usize;
                 if what == "wish" { self.sheet(Sheet::Wish); }
+                if extra.contains("shop") { self.sheet(Sheet::Shop); self.try_on(0, 13, 45); }
                 if matches!(what, "work" | "lesson") {
                     self.lift.x = 0.0;
                     self.tool = SHAPING[i % 6].0;
@@ -2541,3 +2677,40 @@ fn roomy(taken: &[f32]) -> f32 {
 const NAMES: [&str; PEOPLE] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"];
 const STORY: [&str; order::STORIES] = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13", "s14", "s15", "s16", "s17", "s18", "s19"];
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_bought_without_a_yes() {
+        let mut a = App::new("en", "", 1);
+        a.save.coins = 100;
+        let new = (0..PIGMENTS.len() as u8).find(|i| !a.owns(0, *i)).unwrap();
+        a.sheet(Sheet::Shop);
+        // Looking at it costs nothing, and "back" only closes the card.
+        a.try_on(0, new, 60);
+        assert!(a.save.coins == 100 && !a.owns(0, new) && a.trying.is_some());
+        assert!(a.back() && a.trying.is_none() && a.sheet == Sheet::Shop);
+        a.try_on(0, new, 60);
+        a.purchase(0, new, 60);
+        assert!(a.save.coins == 40 && a.owns(0, new) && a.trying.is_none());
+        // Not twice, and not without coins.
+        a.purchase(0, new, 60);
+        assert_eq!(a.save.coins, 40);
+        let tattoo = (0..tattoo::COUNT as u8).find(|i| !a.owns(7, *i)).unwrap();
+        a.purchase(7, tattoo, 41);
+        assert!(a.save.coins == 40 && !a.owns(7, tattoo));
+    }
+
+    #[test]
+    fn everything_can_be_tried_on() {
+        let plain = |kind, i| wearing(None, kind, i);
+        for i in 0..PIGMENTS.len() as u8 { assert_eq!(plain(0, i).coat.base, Some(Hue::new(i))); }
+        for i in 0..PATTERNS as u8 { assert!(plain(1, i).coat.layers.len() == 1); }
+        for i in 0..RELIEFS as u8 { assert!(plain(8, i).carve.len() == 1); }
+        for (k, n) in PARTS.iter().enumerate() { for i in 1..*n as u8 { assert_eq!(plain(3 + k, i).parts[k], i); } }
+        // The vase in work keeps what it has.
+        let mine = plain(1, 3);
+        assert_eq!(wearing(Some(mine), 7, 2).coat.layers.len(), 2);
+    }
+}
