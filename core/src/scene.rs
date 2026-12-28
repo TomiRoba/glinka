@@ -5,7 +5,8 @@
 
 use crate::draw::*;
 use crate::paint::{Canvas, SIZE};
-use crate::life::{Life, LifeVertex};
+use crate::crowd::Crowd;
+use crate::life::{Life, LifeVertex, Shapes};
 use crate::nature;
 use crate::rng::Rng;
 use crate::room::{self, Mat, Place, Room, Skin, LIGHTMAP, RANGE};
@@ -171,7 +172,9 @@ void main() {
 }";
 
 const FLAT_V: &str = "attribute vec2 aP; varying vec2 vU; void main() { vU = aP * 0.5 + 0.5; gl_Position = vec4(aP, 0.0, 1.0); }";
-const COPY_F: &str = "varying vec2 vU; uniform sampler2D uT; void main() { gl_FragColor = vec4(texture2D(uT, vU).rgb, 1.0); }";
+/// Fills the gaps between the samples of the blur.
+const COPY_F: &str = "varying vec2 vU; uniform sampler2D uT; uniform vec2 uR; vec3 at(float x, float y) { return texture2D(uT, vU + vec2(x, y) * uR).rgb; }
+void main() { gl_FragColor = vec4((at(1.9, 0.7) + at(-0.7, 1.9) + at(-1.9, -0.7) + at(0.7, -1.9)) * 0.25, 1.0); }";
 
 /// Out of focus: a disc of samples in which bright ones weigh more.
 fn blur_shader(taps: usize) -> String {
@@ -201,6 +204,43 @@ void main() {
   gl_FragColor = vec4(show(vC * (l * (1.0 - 0.5 * vN.w) + vN.w * 0.9)), 1.0);
 }";
 
+/// Fur in thin layers above the skin: each hair is a dot which gets smaller towards its tip.
+const FUR_V: &str = "
+attribute vec3 aP; attribute vec4 aN; attribute vec4 aC; attribute vec2 aT; uniform mat4 uVP; uniform float uLayer; uniform vec3 uComb;
+varying vec4 vN; varying vec3 vC; varying vec3 vP; varying vec3 vT;
+void main() {
+  vN = vec4(aN.xyz, uLayer > 0.0 ? 0.0 : aN.w); vC = aC.rgb * aC.rgb; vT = vec3(aT * 620.0, aC.a);
+  vP = aP + (normalize(aN.xyz) * uLayer + uComb * uLayer * uLayer) * aC.a * 0.021;
+  gl_Position = uVP * vec4(vP, 1.0);
+}";
+const FUR_F: &str = "
+varying vec4 vN; varying vec3 vC; varying vec3 vP; varying vec3 vT;
+uniform samplerCube uSoft; uniform vec3 uSun; uniform vec3 uSunDir; uniform vec3 uEye; uniform float uLayer;
+float hash(vec2 p) { p = fract(p * vec2(0.1031, 0.1370)); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x); }
+void main() {
+  vec2 q = vec2(vT.x * 0.55, vT.y);
+  vec2 k = floor(q);
+  float h = hash(k + 57.0), a = 1.0;
+  if (uLayer > 0.0) {
+    if (vT.z < 0.02) discard;
+    vec2 d = fract(q) - 0.5 - 0.3 * (vec2(hash(k + 11.0), hash(k + 91.0)) - 0.5);
+    a = clamp((0.62 * (1.0 - uLayer / (0.35 + 0.65 * h)) + 0.10 - length(d) * 0.55) * 9.0, 0.0, 1.0);
+    if (a < 0.05) discard;
+  }
+  vec3 n = normalize(vN.xyz);
+  vec3 v = normalize(vP - uEye);
+  if (dot(n, v) > 0.0) n = -n;
+  float s = dot(n, uSunDir);
+  float e = 1.0 + dot(n, v);
+  vec3 l = open(textureCube(uSoft, n).rgb) * 1.25 + uSun * (max(s * 0.8 + 0.2, 0.0) + 0.45 * e * e * max(dot(v, uSunDir) * 0.5 + 0.5, 0.0) * uLayer);
+  /* Dark between the hairs, light at their tips. */
+  float deep = vT.z < 0.02 ? 1.0 : mix(0.62, 1.22, uLayer) * (0.84 + 0.32 * h);
+  vec3 c = vC * deep * (l * (1.0 - 0.5 * vN.w) + vN.w * 0.9);
+  /* Quiet colours: it belongs to the background. */
+  c = show(mix(c, vec3(dot(c, vec3(0.3, 0.6, 0.1))), 0.22) * 0.88);
+  gl_FragColor = vec4(min(c, vec3(0.80)), 1.0) * a;
+}";
+
 const GLOW_V: &str = "
 attribute vec3 aP; attribute vec2 aU; attribute vec4 aC;
 uniform mat4 uVP; varying vec2 vU; varying vec4 vC;
@@ -213,6 +253,10 @@ void main() {
   d = d * d * (3.0 - 2.0 * d);
   gl_FragColor = vC * d;
 }";
+
+const FOLK_F: &str = "
+varying vec2 vU; varying vec4 vC; uniform sampler2D uT;
+void main() { gl_FragColor = texture2D(uT, vU) * vC; }";
 
 const LAYOUT_ROOM: [(i32, u32, bool); 5] = [(3, glow::FLOAT, false), (4, glow::BYTE, true), (2, glow::FLOAT, false), (2, glow::UNSIGNED_SHORT, true), (4, glow::UNSIGNED_BYTE, true)];
 const LAYOUT_VASE: [(i32, u32, bool); 3] = [(3, glow::FLOAT, false), (4, glow::BYTE, true), (2, glow::FLOAT, false)];
@@ -363,6 +407,10 @@ pub struct Scene {
     glow: Program,
     dome: Program,
     life: Program,
+    folk: Option<Program>,
+    fur: Option<Program>,
+    /// The portraits of all customers.
+    pub faces: glow::Texture,
     blur: [Option<Program>; 2],
     copy: Program,
     body: Vec<(Buffer, Skin, Place, bool)>,
@@ -570,10 +618,11 @@ fn cloud_texture(gl: &Gl, data: &[u8]) -> glow::Texture {
 impl Scene {
     pub fn new(gl: &Gl) -> Result<Scene, String> {
         // Each takes a moment, so they are made side by side.
-        let (tile, clay, wood, wall, bark, cloud) = std::thread::scope(|s| {
+        let (tile, clay, wood, wall, bark, cloud, faces) = std::thread::scope(|s| {
+            let f = s.spawn(|| crate::draw::decode_clear(include_bytes!("../assets/faces.webp")));
             let (a, b, c, d, e) = (s.spawn(tile_texture), s.spawn(clay_texture), s.spawn(wood_texture), s.spawn(wall_texture), s.spawn(cloud_data));
             let bark = bark_texture();
-            (a.join().expect("tile"), b.join().expect("clay"), c.join().expect("wood"), d.join().expect("wall"), bark, e.join().expect("cloud"))
+            (a.join().expect("tile"), b.join().expect("clay"), c.join().expect("wood"), d.join().expect("wall"), bark, e.join().expect("cloud"), f.join().expect("faces"))
         });
         let make = |n: usize, d: &[u8]| texture(gl, n, n, 4, Some(d), Wrap::Repeat, true);
         let (tile, rough, plaster, wood, wall, bark) = (make(tile.0, &tile.1), make(clay.0, &clay.1), make(clay.0, &clay.2), make(wood.0, &wood.1), make(wall.0, &wall.1), make(bark.0, &bark.1));
@@ -593,6 +642,7 @@ impl Scene {
         screen.fill(gl, &[[-1.0f32, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]], &[0, 1, 2, 0, 2, 3], glow::STATIC_DRAW);
         let dome = format!("{range}\n#define EYE vec3({:.3}, {:.3}, {:.3})", nature::EYE.x, nature::EYE.y, nature::EYE.z);
         Ok(Scene {
+            faces: texture(gl, faces.0, faces.1, 4, Some(&faces.2), Wrap::Clamp, false), folk: None, fur: None,
             walls: [None, None], ground: None,
             dome: Program::new(gl, &dome, DOME_V, &format!("{TONE}{DOME_F}"), &["aP", "aU", "aC"])?,
             life: make(LIFE_V, LIFE_F, &["aP", "aN", "aC"])?,
@@ -780,9 +830,9 @@ impl Scene {
         }
     }
 
-    fn living(&mut self, gl: &Gl, view: &View, life: &Life) {
+    fn living(&mut self, gl: &Gl, view: &View, shapes: &Shapes) {
         let (dir, sun) = self.sun();
-        self.moving.fill(gl, &life.shapes.v, &life.shapes.i, glow::DYNAMIC_DRAW);
+        self.moving.fill(gl, &shapes.v, &shapes.i, glow::DYNAMIC_DRAW);
         let t = self.times[self.place as usize][usize::from(self.night)].as_ref().unwrap();
         let p = &self.life;
         p.bind(gl);
@@ -790,15 +840,78 @@ impl Scene {
         p.v3(gl, "uExp", self.exposure());
         p.v3(gl, "uEye", view.eye);
         p.v3(gl, "uSunDir", dir);
-        p.v3(gl, "uSun", sun * if self.night { 0.35 } else { 0.8 });
+        p.v3(gl, "uSun", sun * if self.night { 0.35 } else if self.place == Place::Workshop { 0.22 } else { 0.8 });
         p.i(gl, "uSoft", 2);
         bind_cube(gl, 2, Some(t.soft));
         self.moving.bind(gl, &LAYOUT_LIFE);
         self.moving.draw(gl, 0, self.moving.count);
     }
 
+    /// The cat, layer by layer.
+    fn furry(&mut self, gl: &Gl, view: &View, life: &Life) {
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        struct V(LifeVertex, [f32; 2]);
+        let b = &life.body;
+        let v: Vec<V> = b.v.iter().enumerate().map(|(i, v)| V(*v, b.skin.get(i).copied().unwrap_or_default())).collect();
+        self.moving.fill(gl, &v, &b.i, glow::DYNAMIC_DRAW);
+        if self.fur.is_none() { self.fur = Some(Program::new(gl, &format!("#define RANGE {RANGE:.1}"), FUR_V, &format!("{TONE}{FUR_F}"), &["aP", "aN", "aC", "aT"]).unwrap_or_else(|e| panic!("{e}"))); }
+        let (dir, sun) = self.sun();
+        let t = self.times[self.place as usize][usize::from(self.night)].as_ref().unwrap();
+        let p = self.fur.as_ref().unwrap();
+        p.bind(gl);
+        p.m(gl, "uVP", &view.matrix());
+        p.v3(gl, "uExp", self.exposure());
+        p.v3(gl, "uEye", view.eye);
+        p.v3(gl, "uSunDir", dir);
+        p.v3(gl, "uSun", sun * if self.night { 0.35 } else if self.place == Place::Workshop { 0.22 } else { 0.8 });
+        p.v3(gl, "uComb", life.comb());
+        p.i(gl, "uSoft", 2);
+        bind_cube(gl, 2, Some(t.soft));
+        self.moving.bind(gl, &[LAYOUT_LIFE[0], LAYOUT_LIFE[1], LAYOUT_LIFE[2], (2, glow::FLOAT, false)]);
+        // Far away and out of focus, a few layers are enough.
+        let n = if self.good { 6 } else { 3 };
+        for k in 0..=n {
+            p.f(gl, "uLayer", k as f32 / n as f32 * 0.96);
+            if k == 1 { unsafe { gl.enable(glow::BLEND); gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA); } }
+            self.moving.draw(gl, 0, self.moving.count);
+        }
+        unsafe { gl.disable(glow::BLEND) };
+    }
+
+    /// The rows of the auction, from the back to the front.
+    fn public(&mut self, gl: &Gl, view: &View, crowd: &mut Crowd) {
+        let m = view.matrix();
+        let light = match (self.place, self.night) { (Place::Meadow, false) => vec3(1.0, 0.97, 0.88), (Place::Meadow, true) => vec3(0.66, 0.62, 0.72), (_, false) => vec3(1.0, 0.95, 0.88), _ => vec3(0.98, 0.80, 0.60) };
+        let half = (view.fov * 0.5).tan();
+        crowd.build(self.place, view.eye, view.at, if view.aspect < 0.72 { half * 0.72 } else { half * view.aspect }, light * self.tint);
+        if self.folk.is_none() { self.folk = Some(Program::new(gl, "", GLOW_V, FOLK_F, &["aP", "aU", "aC"]).unwrap_or_else(|e| panic!("{e}"))); }
+        for r in 0..3 {
+            let v = &crowd.folk[r];
+            let i: Vec<u16> = (0..v.len() as u16 / 4).flat_map(|k| [0, 1, 2, 0, 2, 3].map(|j| k * 4 + j)).collect();
+            self.moving.fill(gl, v, &i, glow::DYNAMIC_DRAW);
+            let p = self.folk.as_ref().unwrap();
+            p.bind(gl);
+            p.m(gl, "uVP", &m);
+            p.i(gl, "uT", 0);
+            bind(gl, 0, Some(self.faces));
+            self.moving.bind(gl, &LAYOUT_GLOW);
+            unsafe {
+                gl.depth_mask(false);
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
+            self.moving.draw(gl, 0, self.moving.count);
+            unsafe {
+                gl.disable(glow::BLEND);
+                gl.depth_mask(true);
+            }
+            self.living(gl, view, &crowd.rails[r]);
+        }
+    }
+
     /// Everything around the vase. `soft` is how far it is out of focus.
-    pub fn draw(&mut self, gl: &Gl, view: &View, size: (i32, i32), to: Option<glow::Framebuffer>, life: &mut Life, soft: f32) {
+    pub fn draw(&mut self, gl: &Gl, view: &View, size: (i32, i32), to: Option<glow::Framebuffer>, life: &mut Life, crowd: &mut Crowd, soft: f32) {
         self.prepare(gl, self.night);
         life.build(self.place, self.night, self.time / 60.0);
         // Half as large, on slow phones a third.
@@ -825,7 +938,8 @@ impl Scene {
         unsafe { gl.clear(glow::DEPTH_BUFFER_BIT) };
         self.solid(gl, view, false);
         if let Some(at) = life.shadow(self.place) { self.shadow(gl, view, at, 0.10, 0.5); }
-        self.living(gl, view, life);
+        self.living(gl, view, &life.shapes);
+        if !life.body.i.is_empty() { self.furry(gl, view, life); }
         self.haze(gl, view);
         if let Some(f) = into {
             let q = usize::from(self.good);
@@ -850,6 +964,7 @@ impl Scene {
             }
             self.copy.bind(gl);
             self.copy.i(gl, "uT", 0);
+            self.copy.v2(gl, "uR", [1.0 / w as f32, 1.0 / h as f32]);
             bind(gl, 0, Some(f[1].1));
             self.screen.draw(gl, 0, 6);
             unsafe {
@@ -857,6 +972,7 @@ impl Scene {
                 gl.depth_mask(true);
             }
         }
+        if crowd.here() { self.public(gl, view, crowd); }
         self.solid(gl, view, true);
     }
 

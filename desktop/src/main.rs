@@ -16,7 +16,7 @@ mod update;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use glinka_core::app::{App, Touch, Update};
-use glinka_core::audio::{Air, Audio};
+use glinka_core::audio::{Air, Audio, Cue};
 use glinka_core::glow::{self, HasContext};
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version};
@@ -275,7 +275,14 @@ fn wav(path: &str, seconds: usize) {
     let mut a = Audio::new(44100);
     a.set(0.8, 0.8, Air::Meadow);
     let mut out = vec![0i16; 44100 * 2 * seconds];
-    out.chunks_mut(2048).for_each(|c| a.fill(c));
+    // With a hall: people come, bid, wonder and clap.
+    let hall = std::env::args().any(|a| a == "--hall");
+    if hall { a.cue(Cue::Crowd(true)); }
+    for (i, c) in out.chunks_mut(44100).enumerate() {
+        if hall && i > 5 && i < 40 && i % 5 == 0 { a.cue(Cue::Bid((i / 5) as u8)); if i % 15 == 0 { a.cue(Cue::Gasp); } }
+        if hall && i == 42 { a.cue(Cue::Gavel); a.cue(Cue::Applause); }
+        a.fill(c);
+    }
     let bytes = (out.len() * 2) as u32;
     let mut f = Vec::from(*b"RIFF");
     f.extend((36 + bytes).to_le_bytes());

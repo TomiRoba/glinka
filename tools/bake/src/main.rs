@@ -4,6 +4,7 @@
 //! It paints the landscape for day and night, and for both places to work at it
 //! writes a light map and what a glazed vase and the floor see around them.
 
+mod faces;
 mod scape;
 
 use glinka_core::glam::{vec3, Vec3};
@@ -236,6 +237,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (dir, samples) = (args.first().map_or("build/light", |s| s), args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(64));
     std::fs::create_dir_all(dir).unwrap();
+    if args.iter().any(|a| a == "faces") { return faces::paint(dir, samples.clamp(1, 5), None) }
     if args.iter().any(|a| a == "scape") {
         for (night, name) in [(false, "day"), (true, "night")] {
             if args.iter().any(|a| a == if night { "day" } else { "night" }) { continue }

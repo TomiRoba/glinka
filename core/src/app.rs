@@ -6,6 +6,7 @@ use crate::draw::*;
 use crate::icons::Icon;
 use crate::lang::{Lang, LANGS};
 use crate::order::{self, price, Auction, Order, Score, Stage, MAX_ORDERS, PAUSE, PEOPLE};
+use crate::crowd::{self, Crowd};
 use crate::life::Life;
 use crate::paint::{Carve, Hue, Layer, PATTERNS, PIGMENTS, RELIEFS};
 use crate::rng::Rng;
@@ -45,7 +46,7 @@ const PART: [&str; 4] = ["handles", "relief", "foot", "rim"];
 /// What the lessons show, in the order of the bits in the save.
 const LESSONS: [&str; 10] = ["l_wheel", "l_wish", "l_form", "l_kiln", "l_color", "l_zone", "l_pattern", "l_spin", "l_give", "l_shop"];
 
-struct Gfx { gl: Gl, scene: Scene, life: Life, main: Model, wish: Model, card: Option<Target>, thumbs: Option<Target>, snap: Option<Target> }
+struct Gfx { gl: Gl, scene: Scene, life: Life, crowd: Crowd, main: Model, wish: Model, card: Option<Target>, thumbs: Option<Target>, snap: Option<Target> }
 
 pub struct App {
     pub save: Save,
@@ -94,7 +95,7 @@ pub struct App {
     turns: f32,
     hurry: f32,
     /// Lets the cat come for a picture: whether it sits.
-    cat: Option<bool>,
+    cat: Option<String>,
     order_at: usize,
     auction: Option<Auction>,
     score: Option<(Score, u32, Order)>,
@@ -118,6 +119,9 @@ pub struct App {
     scale: f32,
     pub paused: bool,
     lesson_time: f32,
+    /// Whether the public is there.
+    full: bool,
+    cheered: bool,
     /// The bubble of the lesson: next, skip and all of it.
     bubble: Option<[Rect; 3]>,
     worked: f32,
@@ -157,7 +161,7 @@ impl App {
             shown: Vase::lump(), look: Look::DONE, remesh: true, repaint: true, recut: true, cut_wait: 0.0, rewish: true, angle: 0.4, spin: 0.35,
             lift: Spring { x: 0.0, v: 0.0 }, squash: Spring { x: 0.0, v: 0.0 }, camera: [Spring { x: 0.0, v: 0.0 }; 7], tool: Tool::Wheel, hold: Hold::None, undo: Vec::new(),
             size_of: 0.4, pull_out: true, part: 0, layer_of_color: 0, band: None, ready_forms: true, hue: Hue::new(2), brush: 0.3, repeat: 1, soft: 1.0, kiln: 0.0, turns: 0.1, hurry: 1.0, cat: None, order_at: 0, auction: None, score: None, sold: None, shop: 0,
-            coins, reveal: None, flip: None, open: None, check: None, update: Update::None, store: 0.0, window: 0.0, longest: 0.0, warm: false, frames: 0, drawn: 0, scale: 1.0, paused: false, lesson_time: 0.0, bubble: None, worked: 0.0,
+            coins, reveal: None, flip: None, open: None, check: None, update: Update::None, store: 0.0, window: 0.0, longest: 0.0, warm: false, frames: 0, drawn: 0, scale: 1.0, paused: false, lesson_time: 0.0, full: false, cheered: false, bubble: None, worked: 0.0,
         };
         a.show_home();
         let c = a.goal();
@@ -173,7 +177,7 @@ impl App {
         scene.place = self.place();
         scene.prepare(&gl, self.save.dark);
         let (main, wish) = (Model::new(&gl), Model::new(&gl));
-        self.gfx = Some(Gfx { scene, life: Life::new(u64::from(self.rng.roll())), main, wish, card: None, thumbs: None, snap: None, gl });
+        self.gfx = Some(Gfx { scene, life: Life::new(u64::from(self.rng.roll())), crowd: Crowd::new(u64::from(self.rng.roll())), main, wish, card: None, thumbs: None, snap: None, gl });
         (self.remesh, self.repaint, self.recut, self.rewish) = (true, true, true, true);
         Ok(())
     }
@@ -431,7 +435,7 @@ impl App {
             (Screen::Intro | Screen::Home | Screen::Story(_), _) => e(vec3(0.22 * sway, 1.36, 2.55), vec3(0.0, 1.16, -1.0), 40.0),
             (Screen::Work, Some(Stage::Bake)) => e(vec3(0.0, 1.38, 2.10), vec3(0.0, 1.20, 0.0), 37.0),
             (Screen::Work, _) => e(vec3(0.0, 1.36, 1.92), vec3(0.0, 1.14, 0.0), 35.0),
-            (Screen::Auction, _) => e(vec3(0.30 * sway, 1.30, 1.95), vec3(0.0, 1.12, 0.0), 35.0),
+            (Screen::Auction, _) => e(vec3(0.24 * sway, 1.50, 2.75), vec3(0.0, 1.30, -0.8), 36.0),
             _ => e(vec3(0.10 * sway, 1.34, 1.85), vec3(0.0, 1.13, 0.0), 35.0),
         }
     }
@@ -442,7 +446,7 @@ impl App {
             (Screen::Work, Some(Stage::Bake)) => 60.0,
             (Screen::Work, _) => 262.0,
             (Screen::Orders, _) => 292.0,
-            (Screen::Auction, _) => 270.0,
+            (Screen::Auction, _) => 300.0,
             (Screen::Result, _) => 372.0,
             (Screen::Story(_), _) => 250.0,
             _ => 210.0,
@@ -500,9 +504,14 @@ impl App {
         let dusk = fast * (0.5 - 0.5 * (self.turns / 12.0 * TAU).cos());
         g.scene.tint = Vec3::ONE.lerp(vec3(0.34, 0.30, 0.42), dusk) * (1.0 + 0.04 * (self.ui.time * 0.13).sin());
         self.soft += (1.0 + 1.3 * fast - self.soft) * (1.0 - (-dt * 3.0).exp());
-        if let Some(sit) = self.cat.take() { g.life.call(0.42, sit); }
+        if let Some(what) = self.cat.take() { g.life.call(if self.save.indoors { 0.85 } else { 0.42 }, &what); }
         g.life.step(dt, g.scene.place);
         for c in g.life.calls.drain(..) { self.ui.cue(c); }
+        // The public comes for the auction, and its voices with it.
+        let sale = self.screen == Screen::Auction;
+        if sale && !self.full { g.crowd.begin(); }
+        if sale != self.full { self.full = sale; self.ui.cue(Cue::Crowd(sale)); }
+        g.crowd.step(dt, sale);
 
         if baking { self.bake(dt); }
         if let Some(a) = &mut self.auction {
@@ -511,11 +520,17 @@ impl App {
                     let n = a.bids as u8;
                     self.ui.cue(Cue::Bid(n));
                     self.ui.kick(id("price"), 9.0);
-                    let who = a.who as u64;
-                    self.ui.kick(id("hop") ^ who << 8, 420.0);
+                    g.crowd.bid(a.who, a.price);
+                    // Now and then the hall is astonished.
+                    if n % 4 == 3 { self.ui.cue(Cue::Gasp); }
                     self.squash.v += 1.2;
                 }
                 if self.auction.as_ref().is_some_and(|a| a.over) { self.sell(); }
+            }
+            if self.sold.is_some() && !self.cheered {
+                self.cheered = true;
+                g.crowd.cheer();
+                self.ui.cue(Cue::Applause);
             }
         }
         if self.screen == Screen::Intro && self.since > 2.9 { self.leave_intro(); }
@@ -611,7 +626,7 @@ impl App {
             }
             None => {
                 self.auction = Some(Auction::new(&w.vase, &mut self.rng));
-                self.sold = None;
+                (self.sold, self.cheered) = (None, false);
                 self.screen = Screen::Auction;
                 self.ui.cue(Cue::Open);
             }
@@ -1052,15 +1067,20 @@ impl App {
     }
 
     /// A round badge with the first letter of the name, in a colour of their own.
-    fn person(&mut self, gl: &Gl, who: usize, m: [f32; 2], s: f32) {
-        const COLORS: [u32; PEOPLE] = [0x7D5A7A, 0x3E5674, 0xA9792F, 0x8C5B3C, 0x4E6B58, 0xA44E3B, 0x8E3F5A, 0x5F7D4A, 0x46708F, 0xB0672F];
-        let name = self.lang.t(NAMES[who % PEOPLE]);
-        let c = name.split(' ').next_back().and_then(|n| n.chars().next()).unwrap_or(' ');
+    /// Portrait of a customer in a circle.
+    fn person(&mut self, faces: glow::Texture, who: usize, m: [f32; 2], s: f32, happy: bool) {
+        const COLORS: [u32; PEOPLE] = [0xC9B4CF, 0xA9BFD2, 0xE9C98C, 0xD9B79C, 0xB4CDB8, 0xE0AE9C, 0xDDB0BE, 0xC5D6AE, 0xB0CADC, 0xE6C197];
         let r = rect(m[0] - s * 0.5, m[1] - s * 0.5, s, s);
         self.ui.shadow(r, s * 0.5, 8.0, 0.2);
         self.ui.flat(r.grow(2.0), s, self.ui.theme.panel);
-        self.ui.slab(r, s * 0.5, rgb(COLORS[who % PEOPLE]));
-        self.ui.text(gl, c.encode_utf8(&mut [0; 4]), m[0], m[1], s * 0.46, Face::Head, Align::Center, rgb(0xFFFAF2));
+        let c = rgb(COLORS[who % PEOPLE]);
+        self.ui.slab(r, s * 0.5, if self.save.dark { mix(c, rgb(0x3A332C), 0.45) } else { c });
+        let t = self.ui.time;
+        let f = who as f32;
+        let mood = if happy { crowd::Mood::Happy } else if crowd::blinks(who, t) { crowd::Mood::Blink } else { crowd::Mood::Calm };
+        // Nobody holds quite still.
+        let lean = 0.035 * (t * 0.9 + f * 2.0).sin() + if happy { 0.05 * (t * 6.0).sin() } else { 0.0 };
+        self.ui.bust(faces, crowd::cell(who, mood), m, s, lean);
     }
 
     fn top_bar(&mut self, g: &mut Gfx) -> bool {
@@ -1109,7 +1129,7 @@ impl App {
                 if off.abs() > w { continue }
                 let (who, story, pay) = { let o = &self.save.orders[i]; (o.who as usize, o.story, o.pay) };
                 let q = area.moved(off, 0.0);
-                self.person(&g.gl, who, [q.x + 48.0, q.y + 56.0], 58.0);
+                self.person(g.scene.faces, who, [q.x + 50.0, q.y + 60.0], 68.0, false);
                 self.ui.label(&g.gl, self.lang.t(NAMES[who]), q.x + 94.0, q.y + 42.0, 19.0, q.w - 196.0, Face::Head, Align::Left, t.ink);
                 self.ui.icon(Icon::Coin, [q.x + 105.0, q.y + 68.0], 21.0, t.gold);
                 self.ui.text(&g.gl, &pay.to_string(), q.x + 120.0, q.y + 68.0, 16.0, Face::Head, Align::Left, t.soft);
@@ -1789,7 +1809,7 @@ impl App {
         }
         let verdict = self.lang.t(["v1", "v2", "v3", "v4", "v5"][stars as usize - 1]);
         self.ui.label(&g.gl, verdict, r.mid()[0], r.y + 62.0, 22.0, w - 40.0, Face::Head, Align::Center, t.ink);
-        self.person(&g.gl, o.who as usize, [x + 58.0, r.y + 126.0], 64.0);
+        self.person(g.scene.faces, o.who as usize, [x + 58.0, r.y + 126.0], 70.0, stars >= 3);
         self.ui.label(&g.gl, self.lang.t(NAMES[o.who as usize]), x + 58.0, r.y + 180.0, 13.0, 96.0, Face::Head, Align::Center, t.soft);
         for (i, (l, v)) in [("r_shape", s.shape), ("r_parts", s.parts), ("r_color", s.color), ("r_pattern", s.pattern)].into_iter().enumerate() {
             let y = r.y + 96.0 + 23.0 * i as f32;
@@ -1820,25 +1840,18 @@ impl App {
         let (x, w) = self.column();
         self.coins(&g.gl, x + w, self.ui.safe[1] + 16.0);
         let e = if self.sold.is_some() { 1.0 } else { ease(self.since / 0.5) };
-        let h = 252.0;
+        let h = 284.0;
+        self.signs(g, e);
         self.ui.alpha = e;
         self.ui.shift = [0.0, 90.0 * (1.0 - e)];
         let r = rect(x, self.ui.h - h - 12.0 - self.ui.safe[3], w, h);
-        // The bidders sit behind the edge and hop when they offer.
-        let n = 5;
-        for i in 0..n {
-            let p = [who, (who + 3) % PEOPLE, (who + 5) % PEOPLE, (who + 6) % PEOPLE, (who + 8) % PEOPLE];
-            // Everyone keeps their seat: five pairs share five places.
-            let seat = (0..PEOPLE / 2).nth(i).unwrap();
-            let me = if who % 5 == seat { who } else { seat + if p.contains(&(seat + 5)) { 5 } else { 0 } };
-            let hop = self.ui.spring(id("hop") ^ (me as u64) << 8, 0.0, (260.0, 11.0));
-            let up = if me == who && bids > 0 { 14.0 } else { 0.0 };
-            let up = self.ui.spring(id("up") ^ (seat as u64) << 8, up, BOUNCY);
-            let m = [x + w * (i as f32 + 0.5) / n as f32, r.y - 18.0 - up - hop.abs().min(26.0)];
-            self.person(&g.gl, me, m, 50.0);
-        }
         self.ui.shadow(r, 26.0, 24.0, 0.28);
         self.ui.slab(r, 26.0, t.panel);
+        // Who leads looks over the edge.
+        if bids > 0 {
+            let k = self.ui.spring(id("leader") ^ (bids as u64) << 8, 1.0, BOUNCY);
+            self.person(g.scene.faces, who, [r.mid()[0], r.y - 14.0 + 26.0 * (1.0 - k)], 72.0 * (0.6 + 0.4 * k), true);
+        }
         let line = match self.sold {
             Some(_) => self.lang.t("sold").to_owned(),
             None if bids == 0 => self.lang.t("no_bids").to_owned(),
@@ -1846,25 +1859,82 @@ impl App {
             // Korean and Japanese put the particle right behind the name.
             None => format!("{}{}{}", self.lang.t(NAMES[who]), if matches!(self.lang.code(), "ja" | "ko" | "zh") { "" } else { " " }, self.lang.t("bids")),
         };
-        self.ui.label(&g.gl, &line, r.mid()[0], r.y + 36.0, 17.0, w - 40.0, Face::Head, Align::Center, t.soft);
+        self.ui.label(&g.gl, &line, r.mid()[0], r.y + 40.0, 17.0, w - 40.0, Face::Head, Align::Center, t.soft);
         let k = 1.0 + self.ui.spring(id("price"), 0.0, (300.0, 14.0)) * 0.6;
         let s = price.to_string();
-        let sw = self.ui.width(&s, 58.0, Face::Head);
-        self.ui.icon(Icon::Coin, [r.mid()[0] - sw * 0.5 - 14.0, r.y + 96.0], 56.0 * k, t.gold);
-        self.ui.text(&g.gl, &s, r.mid()[0] + 24.0, r.y + 96.0, 58.0 * k, Face::Head, Align::Center, t.ink);
+        let sw = self.ui.width(&s, 54.0, Face::Head);
+        self.ui.icon(Icon::Coin, [r.mid()[0] - sw * 0.5 - 14.0, r.y + 90.0], 52.0 * k, t.gold);
+        self.ui.text(&g.gl, &s, r.mid()[0] + 24.0, r.y + 90.0, 54.0 * k, Face::Head, Align::Center, t.ink);
         // The time runs out from both sides.
         if self.sold.is_none() {
             let left = (1.0 - quiet / 5.5).clamp(0.0, 1.0);
             let bw = (w - 80.0) * left;
-            self.ui.flat(rect(r.mid()[0] - (w - 80.0) * 0.5, r.y + 140.0, w - 80.0, 8.0), 4.0, t.key);
-            if bids > 0 { self.ui.flat(rect(r.mid()[0] - bw * 0.5, r.y + 140.0, bw.max(8.0), 8.0), 4.0, if left < 0.45 { t.main } else { t.accent }); }
+            self.ui.flat(rect(r.mid()[0] - (w - 80.0) * 0.5, r.y + 128.0, w - 80.0, 6.0), 4.0, t.key);
+            if bids > 0 { self.ui.flat(rect(r.mid()[0] - bw * 0.5, r.y + 128.0, bw.max(8.0), 6.0), 4.0, if left < 0.45 { t.main } else { t.accent }); }
         }
-        let b = rect(x + 24.0, r.y + h - 84.0, w - 48.0, 62.0);
+        // What the others offered before, the newest first.
+        let old: Vec<(usize, u32)> = self.auction.as_ref().map(|a| a.log.iter().rev().skip(1).take(4).copied().collect()).unwrap_or_default();
+        let step = (w - 40.0) / 4.0;
+        let slide = self.ui.spring_from(id("log") ^ (bids as u64) << 8, -1.0, 0.0, SNAPPY);
+        for (i, (who, price)) in old.iter().enumerate() {
+            let at = i as f32 + slide;
+            let keep = self.ui.alpha;
+            self.ui.alpha = e * (1.0 - (at - 2.6).max(0.0) * 0.9).min(1.0 + at.min(0.0)).clamp(0.0, 1.0);
+            let m = [x + 20.0 + step * at + 20.0, r.y + 164.0];
+            self.person(g.scene.faces, *who, m, 32.0, false);
+            self.ui.text(&g.gl, &price.to_string(), m[0] + 22.0, m[1], 16.0, Face::Head, Align::Left, t.soft);
+            self.ui.alpha = keep;
+        }
+        if let (Some(p), true) = (self.sold, self.since < 1.6) { self.hammer(r, x + w, p); }
+        let b = rect(x + 24.0, r.y + h - 82.0, w - 48.0, 62.0);
         if self.sold.is_some() {
             if self.ui.button(&g.gl, id("done"), b, Some(Icon::Check), self.lang.t("next"), t.main, t.on_main) { self.auction = None; self.sold = None; self.go(Screen::Home); }
         } else if self.ui.button(&g.gl, id("sell"), b, Some(Icon::Gavel), self.lang.t("sell"), t.main, t.on_main) { self.sell(); }
         (self.ui.alpha, self.ui.shift) = (1.0, [0.0; 2]);
         self.look_around();
+    }
+
+    /// The numbers on the raised paddles.
+    fn signs(&mut self, g: &mut Gfx, e: f32) {
+        let m = self.view().matrix();
+        for s in &g.crowd.signs {
+            let p = m.project_point3(s.at);
+            let q = m.project_point3(s.at + Vec3::Y * s.size);
+            let (x, y) = ((p.x * 0.5 + 0.5) * self.ui.w, (0.5 - p.y * 0.5) * self.ui.h);
+            let size = (q.y - p.y) * 0.5 * self.ui.h;
+            let label = s.price.to_string();
+            let wide = self.ui.width(&label, size, Face::Head);
+            self.ui.alpha = e;
+            self.ui.text(&g.gl, &label, x, y, size * (size * 0.95 / wide).min(0.62), Face::Head, Align::Center, rgb(0x3A2A20));
+        }
+        self.ui.alpha = 1.0;
+    }
+
+    /// The hammer falls, and the coins fly to the purse.
+    fn hammer(&mut self, r: Rect, right: f32, price: u32) {
+        let t = self.ui.theme;
+        let s = self.since;
+        let (n, from, to) = ((price / 12).clamp(5, 14), [r.mid()[0], r.y + 90.0], [right - 62.0, self.ui.safe[1] + 35.0]);
+        for i in 0..n {
+            let k = ((s - 0.35 - 0.045 * i as f32) / 0.75).clamp(0.0, 1.0);
+            if k <= 0.0 || k >= 1.0 { continue }
+            let e = k * k * (3.0 - 2.0 * k);
+            let side = ((i * 37 % 11) as f32 / 5.0 - 1.0) * 70.0 * (k * PI).sin();
+            let m = [from[0] + (to[0] - from[0]) * e + side, from[1] + (to[1] - from[1]) * e - 40.0 * (k * PI).sin()];
+            self.ui.icon_turned(Icon::Coin, m, 30.0 - 8.0 * k, k * 5.0 + i as f32, t.gold);
+        }
+        // Lifted, down, up a little, down again.
+        let fall = |a: f32| { let k = ((s - a) / 0.10).clamp(0.0, 1.0); k * k };
+        let turn = -0.9 + 1.1 * fall(0.0) - 0.5 * ((s - 0.10) / 0.10).clamp(0.0, 1.0) * (1.0 - fall(0.22)) - 0.0;
+        let keep = self.ui.alpha;
+        self.ui.alpha *= (1.0 - (s - 1.1) / 0.4).clamp(0.0, 1.0);
+        let m = [r.x + r.w * 0.17, r.y + 74.0];
+        self.ui.icon_turned(Icon::Gavel, m, 74.0, turn, t.main);
+        for a in [0.10, 0.32] {
+            let k = (s - a) / 0.35;
+            if (0.0..1.0).contains(&k) { self.ui.ring([m[0] + 6.0, m[1] + 30.0], 10.0 + 38.0 * k, 3.0, 0.0, 1.0, fade(t.main, 0.7 * (1.0 - k))); }
+        }
+        self.ui.alpha = keep;
     }
 
     // Sheets over everything ---------------------------------------------------
@@ -2195,7 +2265,7 @@ impl App {
         }
         // Behind the closed curtain there is nothing to see.
         if self.screen != Screen::Intro || self.since > 2.0 || self.frames < 3 {
-            g.scene.draw(gl, &view, (w, h), to, &mut g.life, self.soft);
+            g.scene.draw(gl, &view, (w, h), to, &mut g.life, &mut g.crowd, self.soft);
             g.scene.turning(gl, &view, self.angle);
             let at = self.table();
             let k = self.squash.x.clamp(-0.4, 0.4) * 0.22;
@@ -2276,7 +2346,7 @@ impl App {
         let (what, extra) = what.split_once(':').unwrap_or((what, ""));
         if what != "lesson" && what != "story" { self.save.lesson = (1 << LESSONS.len()) - 1; }
         if extra.contains("rich") { all(self); self.save.coins = 640; self.save.done = 9; self.save.orders.clear(); for _ in 0..3 { let o = Order::random(&mut self.rng, &self.save); self.save.orders.push(o); } }
-        if extra.contains("cat") { self.cat = Some(extra.contains("sits")); }
+        if extra.contains("cat") { self.cat = Some(extra.to_string()); }
         if extra.contains("indoors") { self.save.indoors = true; if let Some(g) = &mut self.gfx { g.scene.place = Place::Workshop; } }
         let order = self.save.orders.first().cloned();
         match what {

@@ -51,7 +51,7 @@ impl Rect {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Spring { pub x: f32, pub v: f32 }
 
 impl Spring {
@@ -139,6 +139,11 @@ void main() {
     c.a *= clamp(0.5 - d, 0.0, 1.0) * step(vD.y, a) * step(a, vD.z);
   } else if (k < 7.5) {
     c.a *= vU.y * vU.y;
+  } else if (k > 9.5) {
+    /* A portrait: its shoulders stay in a circle, the head may look out of it. */
+    vec4 g = texture2D(uImage, vU) * c.a;
+    vec2 p = (vU - vD.xy) / vH;
+    gl_FragColor = g * (p.y > 0.0 ? clamp((1.0 - length(p)) * vD.z + 0.5, 0.0, 1.0) : 1.0); return;
   } else {
     /* Everything outside of a growing circle. */
     float d = length(gl_FragCoord.xy - vD.xy) - vD.z;
@@ -450,6 +455,27 @@ impl Ui {
         let p = [[r.x, r.y], [r.x + r.w, r.y], [r.x + r.w, r.y + r.h], [r.x, r.y + r.h]];
         // Pictures drawn by the graphics card begin at the bottom.
         self.push(p, [[uv[0], uv[3]], [uv[2], uv[3]], [uv[2], uv[1]], [uv[0], uv[1]]], [0.0; 2], [0.0, 0.0, 0.0, 4.0], [1.0; 4]);
+    }
+
+    /// Portrait in a circle around `m`.
+    pub fn bust(&mut self, t: glow::Texture, uv: [f32; 4], m: [f32; 2], d: f32, turn: f32) {
+        use crate::crowd::{SIDE, UPPER};
+        let clip = self.clips.last().copied();
+        self.batches.push(Batch { first: self.index.len(), clip, image: Some(t) });
+        // The circle in the units of the portrait: its middle and radius.
+        let (y, r) = (-0.06, 1.06);
+        let k = d * 0.5 / r;
+        let (s, o) = turn.sin_cos();
+        let q = [(-0.5, 0.0), (0.5, 0.0), (0.5, 1.0), (-0.5, 1.0)].map(|(i, j): (f32, f32)| {
+            // It leans around the breast.
+            let (a, b) = (i * SIDE * k, (y + 1.0 - (UPPER - j * SIDE)) * k - k);
+            let b1 = b - k;
+            [m[0] + a * o - b1 * s, m[1] + k + a * s + b1 * o]
+        });
+        let (w, h) = (uv[2] - uv[0], uv[3] - uv[1]);
+        let mid = [uv[0] + w * 0.5, uv[1] + h * (UPPER - y) / SIDE];
+        self.push(q, [[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]], [w * r / SIDE, h * r / SIDE], [mid[0], mid[1], d * 0.5 * self.px, 10.0], [1.0; 4]);
+        self.batches.push(Batch { first: self.index.len(), clip, image: None });
     }
 
     pub fn clip(&mut self, r: Rect) {

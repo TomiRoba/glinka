@@ -120,6 +120,16 @@ pub fn decode(webp: &[u8]) -> (usize, usize, Vec<u8>) {
     (w as usize, h as usize, out)
 }
 
+/// Picture with a cover, its colours already multiplied by it.
+pub fn decode_clear(webp: &[u8]) -> (usize, usize, Vec<u8>) {
+    let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(webp)).expect("picture");
+    let (w, h) = d.dimensions();
+    let mut out = vec![0; d.output_buffer_size().expect("size")];
+    d.read_image(&mut out).expect("picture");
+    for p in out.chunks_exact_mut(4) { for i in 0..3 { p[i] = (p[i] as u16 * p[3] as u16 / 255) as u8; } }
+    (w as usize, h as usize, out)
+}
+
 pub fn bind(gl: &Gl, unit: u32, t: Option<glow::Texture>) {
     unsafe {
         gl.active_texture(glow::TEXTURE0 + unit);

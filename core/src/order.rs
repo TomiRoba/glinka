@@ -144,6 +144,8 @@ pub struct Auction {
     /// Who offered last.
     pub who: usize,
     pub bids: u32,
+    /// Everything offered so far.
+    pub log: Vec<(usize, u32)>,
     pub worth: f32,
     /// Seconds without an offer.
     pub quiet: f32,
@@ -155,7 +157,7 @@ pub struct Auction {
 impl Auction {
     pub fn new(v: &Vase, rng: &mut Rng) -> Auction {
         let worth = (18.0 + v.effort() * 44.0) * rng.range(0.85, 1.3);
-        Auction { price: (worth * 0.3) as u32 / 5 * 5 + 5, who: 0, bids: 0, worth, quiet: 0.0, next: 1.6, over: false, rng: Rng::new(rng.roll() as u64) }
+        Auction { price: (worth * 0.3) as u32 / 5 * 5 + 5, who: 0, bids: 0, log: Vec::new(), worth, quiet: 0.0, next: 2.6, over: false, rng: Rng::new(rng.roll() as u64) }
     }
     /// True when somebody offered more.
     pub fn tick(&mut self, dt: f32) -> bool {
@@ -177,6 +179,7 @@ impl Auction {
         self.price += step;
         self.who = (self.who + 1 + self.rng.below(PEOPLE - 1)) % PEOPLE;
         self.bids += 1;
+        self.log.push((self.who, self.price));
         self.quiet = 0.0;
         true
     }

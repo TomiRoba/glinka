@@ -94,7 +94,7 @@ def build_java(sdk, tools, work, args, version, code):
     debug = [] if args.release else ["--debug-mode"]
     run(tools / "aapt2", "link", "-I", platform, "--manifest", manifest, "-o", apk, "--java", work / "gen",
         "--min-sdk-version", MIN_SDK, "--target-sdk-version", TARGET_SDK,
-        "--version-name", version, "--version-code", code, "--auto-add-overlay", *debug, work / "res.zip")
+        "--version-name", version, "--version-code", code, "--auto-add-overlay", *debug, *(["--rename-manifest-package", "io.github.tomiroba.pottery.test"] if args.twin else []), work / "res.zip")
     sources = [*(ANDROID / "java").rglob("*.java"), *(work / "gen").rglob("*.java")]
     run("javac", "-encoding", "UTF-8", "-source", "11", "-target", "11", "-Xlint:-options", "-nowarn",
         "-classpath", platform, "-d", work / "classes", *sources)
@@ -136,11 +136,12 @@ def main():
     a.add_argument("--abi", action="append", choices=ABIS)
     a.add_argument("--version", help="override the version from Cargo.toml")
     a.add_argument("--update-url", help="other address for update checks, only for tests")
+    a.add_argument("--twin", action="store_true", help="installs beside the game with a save of its own, only for tests")
     a.add_argument("--describe", type=Path, nargs="*", metavar="FILE", help="write update.json for the package and these files")
     a.add_argument("--out", type=Path)
     args = a.parse_args()
-    if args.release and args.update_url:
-        sys.exit("--update-url is not allowed in releases")
+    if args.release and (args.update_url or args.twin):
+        sys.exit("--update-url and --twin are not allowed in releases")
 
     version = args.version or re.search(r'^version = "(.+)"', (ROOT / "Cargo.toml").read_text("utf-8"), re.M)[1]
     major, minor, patch = map(int, version.split("."))

@@ -18,6 +18,8 @@ pub enum Cue {
     /// The clock while a vase is baked, from slow to fast, and its bell.
     Tick(f32), Bell,
     Meow, Brush, Dip, Stamp, Coin, Bid(u8), Gavel, Star(u8), Win, Paper,
+    /// The hall of the auction fills or empties, is astonished, claps.
+    Crowd(bool), Gasp, Applause,
     /// The first moment of the game.
     Hello,
 }
@@ -44,6 +46,8 @@ enum Wave {
     Pad, Bass, Sine, Noise,
     /// A cat.
     Voice,
+    /// Somebody talking further away: only the vowels are left.
+    Talk,
     /// Sine with a wet vowel to it.
     Squash,
 }
@@ -116,6 +120,13 @@ pub struct Audio {
     clock: f32,
     bird: f32,
     beat: f32,
+    /// People: whether they are there, how loud, when the next word comes, how much they clap.
+    crowd: bool,
+    hum: f32,
+    word: f32,
+    clap: f32,
+    claps: [[f32; 3]; 5],
+    room: [f32; 4],
     gain: f32,
     squish: f32,
     tick: bool,
@@ -131,7 +142,7 @@ impl Audio {
         let pass = |d: f32| vec![Echo::new(r, 11.3 + d), Echo::new(r, 3.7 + d)];
         Audio {
             rate: r, notes: Vec::with_capacity(96), combs: [make(0.0), make(1.9)], passes: [pass(0.0), pass(0.3)], song: 0, bar: 0, wait: 1.6, motif: Vec::new(), last: 4,
-            music: 0.7, sound: 0.8, air: Air::Meadow, near: [0.0; 3], clock: 0.0, bird: 2.5, beat: 0.0, gain: 0.0, squish: 0.0, tick: false, voice: 0.6, low: [0.0; 8], rng: Rng::new(2024),
+            music: 0.7, sound: 0.8, air: Air::Meadow, near: [0.0; 3], clock: 0.0, bird: 2.5, beat: 0.0, crowd: false, hum: 0.0, word: 0.0, clap: 0.0, claps: [[0.0; 3]; 5], room: [0.0; 4], gain: 0.0, squish: 0.0, tick: false, voice: 0.6, low: [0.0; 8], rng: Rng::new(2024),
         }
     }
 
@@ -190,10 +201,49 @@ impl Audio {
             Cue::Star(n) => { let k = [67.0, 71.0, 74.0, 79.0, 83.0][n as usize % 5]; self.tune(Kalimba, &[(0.0, k), (0.02, k + 12.0)], 0.9, 0.26); self.play(Squash, 0.0, (300.0, 700.0), 0.003, 0.07, 0.25) }
             Cue::Win => self.tune(Mallet, &[(0.0, 60.0), (0.0, 67.0), (0.12, 72.0), (0.24, 76.0), (0.36, 79.0), (0.55, 84.0)], 1.6, 0.24),
             Cue::Paper => { for t in [0.0, 0.05, 0.11] { let f = self.rng.range(2400.0, 4200.0); self.play(Noise, t, (f, f * 0.6), 0.01, 0.07, 0.16) } }
+            Cue::Crowd(on) => { self.crowd = on; if on { self.word = 0.2; } else { self.clap = self.clap.min(0.4); } }
+            // Many say "ooh", each at their own height.
+            Cue::Gasp => for _ in 0..7 {
+                let f = self.rng.range(150.0, 330.0);
+                let (at, len) = (self.rng.range(0.02, 0.22), self.rng.range(0.5, 0.9));
+                self.speak(at, (f * 0.94, f * 1.10), len, 0.036, 430.0);
+            },
+            Cue::Applause => {
+                self.clap = 3.6;
+                for _ in 0..5 { let f = self.rng.range(180.0, 360.0); let at = self.rng.range(0.05, 0.6); self.speak(at, (f, f * 1.25), 0.55, 0.036, 700.0); }
+            }
             Cue::Hello => {
                 for (t, f) in [(0.12, 150.0), (0.52, 190.0), (0.86, 240.0)] { self.play(Squash, t, (f, f * 2.1), 0.02, 0.2, 0.4); self.play(Noise, t, (700.0, 300.0), 0.02, 0.14, 0.18) }
                 self.tune(Mallet, &[(1.15, 65.0), (1.27, 69.0), (1.39, 72.0), (1.55, 76.0), (1.8, 84.0)], 1.6, 0.22);
             }
+        }
+    }
+
+    /// A vowel of somebody in the hall; `vowel` is where it rings.
+    fn speak(&mut self, at: f32, f: (f32, f32), len: f32, vol: f32, vowel: f32) {
+        if self.notes.len() < 84 {
+            let pan = self.rng.range(-0.95, 0.95);
+            self.notes.push(Note { wave: Wave::Talk, f0: f.0, f1: f.1, at: -at, attack: 0.05, len, vol, pan, phase: 0.0, low: vowel, band: 0.0, music: false });
+        }
+    }
+
+    /// Voices of the public: short sentences of a few vowels, never a word one could understand.
+    fn chatter(&mut self, dt: f32) {
+        self.hum += (f32::from(u8::from(self.crowd)) - self.hum) * (dt * 1.4).min(1.0);
+        if !self.crowd { return }
+        self.word -= dt;
+        if self.word > 0.0 { return }
+        self.word = self.rng.range(0.10, 0.42);
+        let base = if self.rng.chance(0.5) { self.rng.range(95.0, 145.0) } else { self.rng.range(170.0, 250.0) };
+        let vol = self.rng.range(0.013, 0.031);
+        let mut at = 0.0;
+        for _ in 0..2 + self.rng.below(5) {
+            let f = base * self.rng.range(0.88, 1.16);
+            let len = self.rng.range(0.09, 0.21);
+            let vowel = self.rng.pick(&[420.0, 520.0, 640.0, 760.0, 350.0]);
+            let bend = self.rng.range(0.90, 1.08);
+            self.speak(at, (f, f * bend), len, vol, vowel);
+            at += len * 0.92;
         }
     }
 
@@ -296,6 +346,8 @@ impl Audio {
             self.squish -= len;
             if self.wait <= 0.0 { self.compose(); }
             self.around(len);
+            self.chatter(len);
+            self.clap = (self.clap - len).max(0.0);
             let goal = match self.air { Air::Meadow => [1.0, 1.0, 0.0], Air::MeadowNight => [0.55, 0.9, 1.0], Air::Workshop => [0.22, 0.0, 0.0], Air::WorkshopNight => [0.16, 0.0, 0.22] };
             for (n, g) in self.near.iter_mut().zip(goal) { *n += (g - *n) * (len * 1.2).min(1.0); }
             self.beat = (self.beat + len) % 7200.0;
@@ -332,6 +384,11 @@ impl Audio {
                             let open = 2300.0 - 1700.0 * k;
                             (1..=7).map(|h| { let d = (h as f32 * f - open) / 650.0; sine(p * h as f32) * ((-d * d).exp() + 0.35 / h as f32) }).sum::<f32>() * (fall * 3.0).min(1.0)
                         }
+                        Wave::Talk => {
+                            // Overtones around two places where the mouth rings.
+                            let (a, b) = (n.low, n.low * 2.3 + 300.0);
+                            (1..=6).map(|h| { let q = h as f32 * f; let (d, e) = ((q - a) / 170.0, (q - b) / 260.0); sine(p * h as f32) * (1.0 / (1.0 + d * d) + 0.32 / (1.0 + e * e)) }).sum::<f32>() * (fall * 3.5).min(1.0)
+                        }
                         Wave::Bass => (sine(p) + 0.28 * sine(p * 2.0) * fall + 0.1 * sine(p * 3.0) * fall * fall) * fall.sqrt() * (fall * 6.0).min(1.0),
                         Wave::Sine => sine(p) * fall * fall,
                         Wave::Squash => { let m = 1.0 + 0.9 * sine(p * 0.5) * fall; sine(p + 0.22 * m * sine(p * 2.0)) * fall * fall }
@@ -364,6 +421,34 @@ impl Audio {
                     let k = 0.010 * self.near[2] * self.sound;
                     l += sine(self.low[6]) * chirp[0] * k;
                     r += sine(self.low[7]) * chirp[1] * k * 0.8;
+                }
+                if self.hum > 0.002 {
+                    // Under the voices a hall is never silent.
+                    self.room[0] += (x - self.room[0]) * 0.055;
+                    self.room[1] += (self.room[0] - self.room[1]) * 0.020;
+                    let v = (self.room[0] - self.room[1]) * 0.030 * self.hum * self.sound * (0.8 + 0.2 * gust);
+                    l += v;
+                    r += v * 0.9;
+                    wet += v * 0.5;
+                }
+                if self.clap > 0.0 || self.claps.iter().any(|c| c[0] > 0.001) {
+                    // Hands of many: each hit is a short breath of noise at its own height.
+                    let many = (self.clap / 1.6).min(1.0) * 62.0;
+                    if self.rng.unit() < many * dt {
+                        let k = self.rng.below(5);
+                        self.claps[k][0] = self.rng.range(0.35, 1.0);
+                    }
+                    for (k, c) in self.claps.iter_mut().enumerate() {
+                        c[0] *= 1.0 - dt * 95.0;
+                        let q = 0.13 + 0.035 * k as f32;
+                        c[1] += q * c[2];
+                        c[2] += q * (x * c[0] - c[1] - 0.8 * c[2]);
+                        let v = c[2] * 0.42 * self.sound;
+                        let pan = k as f32 / 2.0 - 1.0;
+                        l += v * (1.0 - 0.6 * pan);
+                        r += v * (1.0 + 0.6 * pan);
+                        wet += v * 0.35;
+                    }
                 }
                 let mut side = [0.0; 2];
                 for c in 0..2 {
@@ -400,5 +485,25 @@ mod tests {
         assert!((4_000..32_000).contains(&loud), "{loud}");
         let mean = out.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / out.len() as f64;
         assert!(mean.sqrt() > 400.0, "{}", mean.sqrt());
+    }
+
+    /// The public is heard, but softer than the music; applause is louder than the talk, and all ends with the auction.
+    #[test]
+    fn the_hall_is_alive_but_soft() {
+        let level = |music: f32, cues: &[Cue]| {
+            let mut a = Audio::new(32_000);
+            a.set(music, 1.0, Air::Workshop);
+            let mut out = vec![0i16; 32_000 * 2 * 4];
+            for c in cues { a.cue(*c); a.fill(&mut out); }
+            let loud = out.iter().map(|v| v.unsigned_abs()).max().unwrap();
+            assert!(loud < 32_000, "{loud}");
+            (out.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt()
+        };
+        let on = Cue::Crowd(true);
+        let (music, empty) = (level(1.0, &[Cue::Crowd(false); 3]), level(0.0, &[Cue::Crowd(false); 3]));
+        let (talk, gasp, claps, after) = (level(0.0, &[on, on]), level(0.0, &[on, Cue::Gasp]), level(0.0, &[on, Cue::Applause]), level(0.0, &[on, Cue::Crowd(false), Cue::Crowd(false)]));
+        println!("music {music:.0} empty {empty:.0} talk {talk:.0} gasp {gasp:.0} claps {claps:.0} after {after:.0}");
+        assert!(talk > empty * 2.0 && talk < music * 0.9, "{talk} {music}");
+        assert!(gasp > talk * 1.1 && claps > talk * 1.5 && after < talk * 0.5, "{gasp} {claps} {after}");
     }
 }
