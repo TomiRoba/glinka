@@ -1,8 +1,10 @@
-//! Computes the light of the hall: `cargo run --profile try -p bake -- <folder> [samples]`,
+//! Computes the light of the workshop: `cargo run --profile try -p bake -- <folder> [samples]`,
 //! then `python tools/pack_light.py <folder>` puts the pictures into the game.
 //!
-//! For day, night and the fire of the kiln it writes a light map and what a
-//! glazed vase and the water see around them.
+//! It paints the landscape for day and night, and for both places to work at it
+//! writes a light map and what a glazed vase and the floor see around them.
+
+mod scape;
 
 use glinka_core::glam::{vec3, Vec3};
 use glinka_core::rng::Rng;
@@ -14,7 +16,7 @@ struct Tri { a: Vec3, e1: Vec3, e2: Vec3, patch: u32, uv: [(f32, f32); 3] }
 struct Node { lo: Vec3, hi: Vec3, first: u32, count: u32 }
 struct Hit { t: f32, patch: usize, u: f32, v: f32 }
 
-struct World { room: Room, tris: Vec<Tri>, nodes: Vec<Node>, aimed: Vec<(usize, f32)> }
+struct World<'a> { scape: &'a scape::Scape, sky: Vec<Vec3>, place: Place, sun: (Vec3, Vec3), room: Room, tris: Vec<Tri>, nodes: Vec<Node>, aimed: Vec<(usize, f32)> }
 
 fn split(tris: &mut Vec<Option<Tri>>, order: &mut [usize], start: usize, nodes: &mut Vec<Node>) -> usize {
     let mut lo = Vec3::splat(1e9);
@@ -42,9 +44,21 @@ fn split(tris: &mut Vec<Option<Tri>>, order: &mut [usize], start: usize, nodes: 
     id
 }
 
-impl World {
-    fn new() -> World {
-        let room = Room::new();
+/// The surroundings for scattered light, without details which would only be noise.
+const ROUGH: [usize; 2] = [128, 64];
+
+impl World<'_> {
+    fn new(place: Place, night: bool, scape: &scape::Scape) -> World<'_> {
+        let room = Room::new(place);
+        let sky = (0..ROUGH[0] * ROUGH[1]).map(|i| {
+            let (x, y) = (i % ROUGH[0], i / ROUGH[0]);
+            let k = 8;
+            (0..k * k).map(|s| {
+                let (u, v) = ((x as f32 + (s % k) as f32 / k as f32) / ROUGH[0] as f32, (y as f32 + ((s / k) as f32 + 0.5) / k as f32) / ROUGH[1] as f32);
+                scape.look(glinka_core::nature::direction((u - 0.5) * std::f32::consts::TAU, (0.5 - v) * std::f32::consts::PI)).min(Vec3::splat(3.0))
+            }).sum::<Vec3>() / (k * k) as f32
+        }).collect();
+        let sun = match (place, night) { (_, true) => (glinka_core::nature::MOON, glinka_core::nature::MOON_COLOR), (Place::Meadow, _) => (glinka_core::nature::SUN, glinka_core::nature::SUN_COLOR), _ => (SUN, SUN_COLOR) };
         let mut tris = Vec::new();
         let mut aimed = Vec::new();
         for (k, p) in room.patches.iter().enumerate() {
@@ -64,7 +78,27 @@ impl World {
         let mut nodes = Vec::new();
         split(&mut tris, &mut order, 0, &mut nodes);
         let tris = order.iter().map(|&i| tris[i].take().unwrap()).collect();
-        World { room, tris, nodes, aimed }
+        World { scape, sky, place, sun, room, tris, nodes, aimed }
+    }
+
+    fn around(&self, d: Vec3) -> Vec3 {
+        let (az, el) = glinka_core::nature::angles(d);
+        let (x, y) = (((az / std::f32::consts::TAU + 0.5) * ROUGH[0] as f32) as usize, ((0.5 - el / std::f32::consts::PI) * ROUGH[1] as f32) as usize);
+        self.sky[y.min(ROUGH[1] - 1) * ROUGH[0] + x.min(ROUGH[0] - 1)]
+    }
+
+    /// How much sun gets through the boughs overhead.
+    fn leaves(&self, p: Vec3) -> f32 {
+        if self.place != Place::Meadow { return 1.0 }
+        let d = self.sun.0.normalize();
+        let q = p - d * (p.y / d.y);
+        let n = scape::shade(q.x * 1.5 + 3.0, q.z * 1.5);
+        0.22 + 0.78 * n
+    }
+
+    /// Whether the sun reaches a point.
+    fn lit(&self, p: Vec3, d: Vec3) -> bool {
+        self.cast(p, d, 1e9).is_none_or(|h| self.room.patches[h.patch].mat == Mat::Window)
     }
 
     fn cast(&self, o: Vec3, d: Vec3, far: f32) -> Option<Hit> {
@@ -107,12 +141,10 @@ impl World {
     /// Light of the sun and the small sources which reaches a point.
     fn direct(&self, p: Vec3, n: Vec3, l: Light, rng: &mut Rng, sun: bool) -> Vec3 {
         let mut sum = Vec3::ZERO;
-        if l == Light::Day && sun {
-            let d = (SUN.normalize() + sphere(rng) * 0.012).normalize();
+        if sun {
+            let d = (self.sun.0.normalize() + sphere(rng) * 0.012).normalize();
             let c = n.dot(d);
-            if c > 0.0 && self.cast(p, d, 1e9).is_none_or(|h| self.room.patches[h.patch].mat == Mat::Window) {
-                sum += SUN_COLOR * c * wet(p, p + d * 20.0);
-            }
+            if c > 0.0 && self.lit(p, d) { sum += self.sun.1 * c * self.leaves(p); }
         }
         if l != Light::Day {
             // One of the lamps, more likely a near one.
@@ -134,7 +166,7 @@ impl World {
                 let d = d / r;
                 let (c, o) = (n.dot(d), -m.dot(d));
                 if c > 0.0 && o > 0.0 && self.cast(p, d, r - 0.004).is_none() {
-                    sum += e * wet(p, s) * (c * o * area / (r * r).max(0.004) * total / w / std::f32::consts::PI).min(6.0);
+                    sum += e * (c * o * area / (r * r).max(0.004) * total / w / std::f32::consts::PI).min(6.0);
                 }
             }
         }
@@ -148,11 +180,10 @@ impl World {
         for bounce in 0..6 {
             sum += k * self.direct(p, n, l, rng, bounce > 0);
             let d = (n + sphere(rng)).normalize_or(n);
-            let Some(h) = self.cast(p, d, 1e9) else { break };
+            let Some(h) = self.cast(p, d, 1e9) else { sum += k * self.around(d); break };
             let q = &self.room.patches[h.patch];
             let (s, m, _) = q.at(h.u, h.v);
             let m = if m.dot(d) > 0.0 { -m } else { m };
-            k *= wet(p, s);
             if !q.mat.aimed() { sum += k * q.mat.emission(l); }
             k *= q.mat.albedo();
             if bounce > 1 {
@@ -172,13 +203,6 @@ fn sphere(r: &mut Rng) -> Vec3 {
     let a = r.range(0.0, std::f32::consts::TAU);
     let s = (1.0 - z * z).sqrt();
     vec3(s * a.cos(), s * a.sin(), z)
-}
-
-/// Water swallows red first.
-fn wet(a: Vec3, b: Vec3) -> Vec3 {
-    let part = if a.y < WATER && b.y < WATER { 1.0 } else if (a.y < WATER) != (b.y < WATER) { ((WATER - a.y.min(b.y)) / (a.y - b.y).abs()).clamp(0.0, 1.0) } else { return Vec3::ONE };
-    let l = a.distance(b) * part;
-    vec3((-0.55 * l).exp(), (-0.09 * l).exp(), (-0.13 * l).exp())
 }
 
 fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -210,20 +234,53 @@ fn save(path: &str, w: usize, h: usize, px: &[Vec3]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (dir, samples) = (args.first().map_or("build/light", |s| s), args.get(1).map_or(64, |s| s.parse::<usize>().unwrap()));
+    let (dir, samples) = (args.first().map_or("build/light", |s| s), args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(64));
     std::fs::create_dir_all(dir).unwrap();
-    let w = World::new();
-    let used: usize = w.room.patches.iter().map(|p| p.map[2] * p.map[3]).sum();
-    println!("{} patches, {} triangles, {}% of the light map", w.room.patches.len(), w.tris.len(), used * 100 / LIGHTMAP / LIGHTMAP);
-    for (light, name) in [(Light::Day, "day"), (Light::Night, "night"), (Light::Fire, "fire")] {
+    if args.iter().any(|a| a == "scape") {
+        for (night, name) in [(false, "day"), (true, "night")] {
+            if args.iter().any(|a| a == if night { "day" } else { "night" }) { continue }
+            let start = std::time::Instant::now();
+            let s = scape::Scape::paint(night);
+            // As the game would show it.
+            let (w, h) = (1280, 868);
+            let (a, m) = s.crop(w, h);
+            let e = if night { 1.05 } else { 0.62 };
+            let px: Vec<u8> = (0..w * h).flat_map(|i| {
+                let (u, v) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+                let d = glinka_core::nature::direction((u * 2.0 - 1.0) * glinka_core::nature::WIDE, glinka_core::nature::HIGH + (glinka_core::nature::LOW - glinka_core::nature::HIGH) * v);
+                let _ = &a; let _ = &m;
+                (s.look(d) * e).to_array().map(|c| (((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)).clamp(0.0, 1.0).sqrt() * 255.0) as u8)
+            }).collect();
+            let mut e = png::Encoder::new(std::fs::File::create(format!("{dir}/look_{name}.png")).unwrap(), w as u32, h as u32);
+            e.set_color(png::ColorType::Rgb);
+            e.write_header().unwrap().write_image_data(&px).unwrap();
+            println!("{name}: {:.0} s", start.elapsed().as_secs_f32());
+        }
+        return;
+    }
+    // Any of these words limits the work to a part of it.
+    let only = |a: &str, b: &str| { let has = |s: &str| args.iter().skip(2).any(|x| x == s); (has(a) || !has(b)) && (!has("none")) };
+    for (light, time) in [(Light::Day, "day"), (Light::Night, "night")] {
+        if !only(time, if time == "day" { "night" } else { "day" }) { continue }
+        let scape = scape::Scape::paint(light == Light::Night);
+        let (cw, ch) = (1536, 1040);
+        let (color, mask) = scape.crop(cw, ch);
+        save(&format!("{dir}/{time}_view.png"), cw, ch, &color);
+        save(&format!("{dir}/{time}_mask.png"), cw, ch, &mask.iter().map(|c| *c * *c * RANGE).collect::<Vec<_>>());
+    for (place, name) in [(Place::Meadow, "meadow"), (Place::Workshop, "workshop")] {
+        if !only(name, if name == "meadow" { "workshop" } else { "meadow" }) { continue }
         let start = std::time::Instant::now();
+        let w = World::new(place, light == Light::Night, &scape);
+        let name = format!("{name}_{time}");
+        let used: usize = w.room.patches.iter().map(|p| p.map[2] * p.map[3]).sum();
+        println!("{} patches, {} triangles, {}% of the light map", w.room.patches.len(), w.tris.len(), used * 100 / LIGHTMAP / LIGHTMAP);
         let maps = parallel(w.room.patches.len(), |k| {
             let p = &w.room.patches[k];
             let [_, _, tw, th] = p.map;
             let e = p.mat.emission(light);
             if e != Vec3::ZERO { return vec![e / p.mat.albedo(); tw * th] }
             let mut rng = Rng::new(k as u64 * 77 + 1);
-            let n = if light == Light::Fire { samples / 2 } else { samples };
+            let n = samples;
             let mut soft = vec![Vec3::ZERO; tw * th];
             let mut hard = soft.clone();
             for y in 0..th { for x in 0..tw {
@@ -235,16 +292,16 @@ fn main() {
                     // Smooth normals let rays through the facets, a small step is enough.
                     let c = w.gather(q, m, light, &mut rng);
                     soft[y * tw + x] += c.min(Vec3::splat(12.0)) / n as f32;
-                    if light == Light::Day && s < 24 {
-                        let n = SUN.normalize().dot(m);
-                        if n > 0.0 && w.cast(q, (SUN.normalize() + sphere(&mut rng) * 0.012).normalize(), 1e9).is_none_or(|h| w.room.patches[h.patch].mat == Mat::Window) {
-                            hard[y * tw + x] += SUN_COLOR * n * wet(q, q + SUN * 20.0) / 24.0;
-                        }
+                    if s < 24 {
+                        let to = w.sun.0.normalize();
+                        let n = to.dot(m);
+                        if n > 0.0 && w.lit(q, (to + sphere(&mut rng) * 0.012).normalize()) { hard[y * tw + x] += w.sun.1 * n * w.leaves(q) / 24.0; }
                     }
                 }
             } }
             // The soft part has no edges worth keeping.
-            for r in [1isize, 2, 1] {
+            for r in [1isize, 2, 4, 8, 4, 2, 1] {
+                if r > 2 && tw.min(th) < 48 { continue }
                 let old = soft.clone();
                 for y in 0..th as isize { for x in 0..tw as isize {
                     let mut sum = (Vec3::ZERO, 0.0);
@@ -274,13 +331,13 @@ fn main() {
         save(&format!("{dir}/{name}.png"), LIGHTMAP, LIGHTMAP, &map);
         let look = |o: Vec3, d: Vec3| -> Vec3 {
             // The table hides itself from the vase.
-            let Some(h) = w.cast(o, d, 1e9) else { return Vec3::ZERO };
+            let Some(h) = w.cast(o, d, 1e9) else { return w.scape.look(d) };
             let p = &w.room.patches[h.patch];
             let t = Room::texel(p, h.u, h.v);
-            map[t.y as usize * LIGHTMAP + t.x as usize] * p.mat.albedo() * wet(o, o + d * h.t)
+            map[t.y as usize * LIGHTMAP + t.x as usize] * p.mat.albedo()
         };
-        if light != Light::Fire {
-            for (at, n, view) in [(VIEW_VASE, 128, "vase"), (VIEW_WATER, 256, "water")] {
+        {
+            for (at, n, view) in [(VIEW_VASE, 128, "vase"), (VIEW_ROOM, 256, "room")] {
                 let px = parallel(6 * n, |row| (0..n).map(|x| {
                     let mut rng = Rng::new((row * n + x) as u64);
                     (0..24).map(|_| look(at, face(row / n, (x as f32 + rng.unit()) / n as f32, ((row % n) as f32 + rng.unit()) / n as f32))).sum::<Vec3>() / 24.0
@@ -293,11 +350,12 @@ fn main() {
                 let mut rng = Rng::new((row * n + x) as u64);
                 // Edge texels lie exactly on the edge, so that neighbouring faces agree.
                 let m = face(row / n, x as f32 / (n - 1) as f32, (row % n) as f32 / (n - 1) as f32);
-                (0..12000).map(|_| look(VIEW_VASE, (m + sphere(&mut rng)).normalize_or(m))).sum::<Vec3>() / 12000.0
+                (0..12000).map(|_| look(VIEW_VASE, (m + sphere(&mut rng)).normalize_or(m)).min(Vec3::splat(4.0))).sum::<Vec3>() / 12000.0
             }).collect::<Vec<_>>()).concat();
             save(&format!("{dir}/{name}_soft.png"), n, 6 * n, &px);
         }
         println!("{name}: {:.0} s", start.elapsed().as_secs_f32());
+    }
     }
 }
 

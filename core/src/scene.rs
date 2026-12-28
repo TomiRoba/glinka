@@ -1,61 +1,59 @@
-//! Draws the hall, the water and vases. All light of the hall was computed
-//! ahead of time, so a frame costs little more than looking at pictures.
+//! Draws the two places to work at and the vases. All light was computed ahead
+//! of time, so a frame costs little more than looking at pictures. What lies
+//! behind the wheel is drawn small and blurred, which looks like a real lens
+//! and spares slow phones most of the work.
 
 use crate::draw::*;
 use crate::paint::{Canvas, SIZE};
+use crate::life::{Life, LifeVertex};
+use crate::nature;
 use crate::rng::Rng;
-use crate::room::{self, Mat, Room, LIGHTMAP, RANGE};
-use crate::vase::{Mesh, Vase, Vertex};
+use crate::room::{self, Mat, Place, Room, Skin, LIGHTMAP, RANGE};
+use crate::vase::{self, Mesh, Vase, Vertex};
 use glam::{vec2, vec3, Mat3, Mat4, Vec3};
 use glow::HasContext;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
-const HALL_V: &str = "
+const ROOM_V: &str = "
 attribute vec3 aP; attribute vec4 aN; attribute vec2 aT; attribute vec2 aM; attribute vec4 aC;
 uniform mat4 uVP;
-varying vec2 vT; varying vec2 vM; varying vec4 vC; varying float vK;
+varying vec2 vT; varying vec2 vM; varying vec4 vC;
 #ifdef HQ
 varying vec3 vP; varying vec3 vN;
 #endif
 void main() {
   gl_Position = uVP * vec4(aP, 1.0);
-  vT = aT; vM = aM; vC = aC; vK = aN.w;
+  vT = aT; vM = aM; vC = aC;
 #ifdef HQ
   vP = aP; vN = aN.xyz;
 #endif
 }";
 
 const TONE: &str = "
-uniform float uExp;
+uniform vec3 uExp;
 vec3 tone(vec3 c) { c *= uExp; return (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14); }
 vec3 show(vec3 c) { return sqrt(clamp(tone(c), 0.0, 1.0)); }
 vec3 open(vec3 c) { return c * c * RANGE; }
 ";
 
-const HALL_F: &str = "
-varying vec2 vT; varying vec2 vM; varying vec4 vC; varying float vK;
-uniform sampler2D uMap; uniform sampler2D uTile; uniform sampler2D uCaustic;
-uniform float uTime; uniform vec3 uCause;
-#ifdef FIRE
-uniform sampler2D uFireMap; uniform vec3 uFire;
-#endif
+const ROOM_F: &str = "
+varying vec2 vT; varying vec2 vM; varying vec4 vC;
+uniform sampler2D uMap; uniform sampler2D uTile; uniform float uOpen; uniform vec3 uWarm;
 #ifdef HQ
 varying vec3 vP; varying vec3 vN;
 uniform vec3 uEye; uniform samplerCube uEnv; uniform vec3 uLo; uniform vec3 uHi; uniform vec3 uProbe;
 #endif
 void main() {
   vec3 l = open(texture2D(uMap, vM).rgb);
-#ifdef FIRE
-  vec3 f = texture2D(uFireMap, vM).rgb; l += f * f * RANGE * uFire;
-#endif
+#ifdef GROUND
+  /* The painted ground as it was seen from one place, in the shade of what stands on it. */
+  vec3 w = normalize(vP - GROUND);
+  vec2 a = vec2(atan(w.x, -w.z) / WIDE * 0.5 + 0.5, (asin(clamp(w.y, -1.0, 1.0)) - HIGH) / (LOW - HIGH));
+  vec3 g = open(texture2D(uTile, a).rgb) * (0.42 + 0.68 * smoothstep(0.0, uOpen, dot(l, vec3(0.3, 0.6, 0.1))));
+  gl_FragColor = vec4(show(g + uWarm * l), 1.0);
+}
+#else
   vec4 d = texture2D(uTile, vT);
-#ifdef HQ
-  if (vK > 0.02) {
-    float a = texture2D(uCaustic, vP.xz * 0.42 + vP.yy * 0.23 + vec2(uTime * 0.021, uTime * 0.013)).r;
-    float b = texture2D(uCaustic, vP.zx * 0.35 + vP.yy * 0.19 - vec2(uTime * 0.017, -uTime * 0.019)).r;
-    l += uCause * vK * min(a, b) * (0.25 + l);
-  }
-#endif
   vec3 c = vC.rgb * vC.rgb * d.b * 1.28 * l;
 #ifdef HQ
   vec3 n = normalize(vN);
@@ -72,31 +70,8 @@ void main() {
   c += s * vC.a * d.a * (0.035 + 0.55 * k);
 #endif
   gl_FragColor = vec4(show(c), 1.0);
-}";
-
-const WATER_V: &str = "
-attribute vec3 aP; uniform mat4 uVP; varying vec3 vP;
-void main() { vP = aP; gl_Position = uVP * vec4(aP, 1.0); }";
-
-const WATER_F: &str = "
-varying vec3 vP;
-uniform vec3 uEye; uniform float uTime; uniform sampler2D uWave; uniform samplerCube uEnv;
-uniform vec3 uLo; uniform vec3 uHi; uniform vec3 uProbe; uniform vec3 uDeep;
-void main() {
-  vec2 p = vP.xz;
-  vec2 w = texture2D(uWave, p * 0.23 + vec2(uTime * 0.012, uTime * 0.017)).rg
-         + texture2D(uWave, p.yx * 0.41 - vec2(uTime * 0.021, uTime * 0.011)).rg - 1.0;
-  vec3 v = vP - uEye;
-  float far = length(v); v /= far;
-  vec3 n = normalize(vec3(w.x * 0.16, 1.0, w.y * 0.16));
-  vec3 r = reflect(v, n); r.y = abs(r.y);
-  vec3 q = max((uHi - vP) / r, (uLo - vP) / r);
-  vec3 s = open(textureCube(uEnv, vP + r * min(min(q.x, q.y), q.z) - uProbe).rgb);
-  float k = 1.0 - clamp(-dot(v, n), 0.0, 1.0);
-  k = 0.03 + 0.97 * k * k * k * k * k;
-  float a = clamp(k + 0.16, 0.0, 1.0);
-  gl_FragColor = vec4(show((s * k + uDeep * 0.16) / a) * a, a);
-}";
+}
+#endif";
 
 const VASE_V: &str = "
 attribute vec3 aP; attribute vec4 aN; attribute vec2 aU;
@@ -111,7 +86,7 @@ void main() {
 
 const VASE_F: &str = "
 varying vec3 vP; varying vec4 vN; varying vec2 vU;
-uniform sampler2D uPaint; uniform sampler2D uRough; uniform samplerCube uSoft; uniform samplerCube uEnv;
+uniform sampler2D uPaint; uniform sampler2D uRough; uniform sampler2D uCut; uniform float uCarve; uniform samplerCube uSoft; uniform samplerCube uEnv;
 uniform vec3 uEye; uniform vec3 uClay; uniform vec4 uFlat; uniform vec3 uSun; uniform vec3 uSunDir; uniform vec3 uFill;
 uniform vec4 uFinish; /* gloss, metal, crackle, speckle */
 uniform float uPearl; uniform float uWet; uniform float uPrint; uniform vec2 uGrain; uniform vec3 uGlow; uniform vec4 uKiln; uniform float uGhost;
@@ -124,13 +99,18 @@ void main() {
   vec3 c = mix(uClay * (0.86 + 0.28 * g.a), p.rgb * p.rgb, glaze);
   c = mix(c, c * 0.45, glaze * uFinish.z * smoothstep(0.35, 0.75, g.b));
   c = mix(c, c * 0.35, glaze * uFinish.w * smoothstep(0.72, 0.80, h.a));
+  /* Glaze gathers in what was carved and is thin on the edges. */
+  vec4 q = texture2D(uCut, vU) * uCarve;
+  c *= 1.0 - q.b * mix(0.42, 0.62, glaze);
+  c = mix(c, mix(c * 1.12 + 0.02, uClay * 1.1, 0.35 * glaze), q.a * 0.55);
   vec3 n = normalize(vN.xyz);
   vec3 v = normalize(vP - uEye);
   if (dot(n, v) > 0.0) n = -n;
   vec3 t = normalize(cross(vec3(0.0, 1.0, 0.001), n));
   vec2 e = (g.rg - 0.5) * mix(0.55, 0.05, glaze) + (h.rg - 0.5) * mix(0.55, 0.03, glaze) * uPrint;
+  e += (q.rg * 255.0 - 128.0 * uCarve) / 127.0 * 1.35;
   n = normalize(n + t * e.x + cross(n, t) * e.y);
-  float ao = max(vN.w, 0.0);
+  float ao = max(vN.w, 0.0) * (1.0 - 0.45 * q.b);
   vec3 l = open(textureCube(uSoft, n).rgb) * ao;
   float s = max(dot(n, uSunDir), 0.0);
   l += uSun * s * smoothstep(0.35, 0.8, ao);
@@ -153,6 +133,74 @@ void main() {
   if (uGhost > 0.0) gl_FragColor = vec4(show(z), 1.0) * (0.25 + 0.75 * k) * uGhost;
 }";
 
+/// Sky, clouds and stars behind the painted landscape, which moves in the wind.
+const DOME_V: &str = "
+attribute vec3 aP; attribute vec2 aU; attribute vec3 aC;
+uniform mat4 uVP; varying vec2 vU; varying vec2 vA; varying vec3 vC;
+void main() { vU = aU; vA = aP.xy; vC = aC; float c = cos(aP.y); gl_Position = uVP * vec4(vec3(sin(aP.x) * c, sin(aP.y), -cos(aP.x) * c) * 26.0 + EYE, 1.0); }";
+const DOME_F: &str = "
+varying vec2 vU; varying vec2 vA; varying vec3 vC;
+uniform sampler2D uView; uniform sampler2D uMask; uniform sampler2D uCloud;
+uniform float uTime; uniform vec3 uDark; uniform vec3 uBright; uniform vec3 uMoon; uniform float uStars; uniform float uDrift;
+void main() {
+  vec3 m = texture2D(uMask, vU).rgb;
+  /* Whole crowns lean with the gusts, branches swing in them, leaves tremble. */
+  float gust = 0.55 + 0.45 * sin(uTime * 0.37 + vU.x * 4.0);
+  float a = uTime * 0.9 + vU.x * 9.0 + vU.y * 4.0;
+  float b = uTime * 1.9 + vU.x * 47.0 + vU.y * 29.0;
+  vec2 o = vec2(sin(a) + 0.45 * sin(b), 0.35 * sin(a * 1.3 + 1.0) + 0.35 * sin(b * 1.2)) * gust * 0.0042;
+  o += vec2(sin(uTime * 5.3 + vU.x * 310.0 + vU.y * 170.0), sin(uTime * 4.7 + vU.y * 290.0)) * 0.0006;
+  o *= m.g * m.g;
+  vec3 l = open(texture2D(uView, vU + o).rgb);
+  float k = texture2D(uMask, vU + o).r;
+  /* Light through moving leaves flickers softly. */
+  l *= 1.0 + 0.10 * m.g * sin(b * 0.7 + 2.0) * gust;
+  vec2 u = vec2(vA.x / 3.14159, vA.y / 1.0472);
+  vec3 c = texture2D(uCloud, vec2(u.x + uDrift, u.y)).rgb;
+  vec3 s = vC;
+  if (uStars > 0.0) {
+    float t = texture2D(uCloud, u).b;
+    s += vec3(0.8, 0.9, 1.0) * t * t * uStars * (0.7 + 0.3 * sin(uTime * 2.0 + u.x * 900.0));
+    vec2 d = (vA - uMoon.xy) * vec2(cos(vA.y), 1.0);
+    float r = length(d);
+    float face = 1.0 - 0.35 * texture2D(uCloud, d * 3.0 + 0.37).g;
+    s = mix(s, vec3(2.3, 2.25, 2.0) * face, smoothstep(uMoon.z, uMoon.z * 0.93, r));
+  }
+  s = mix(s, mix(uDark, uBright, c.g), c.r * 0.9);
+  gl_FragColor = vec4(show(mix(s, l, k)), 1.0);
+}";
+
+const FLAT_V: &str = "attribute vec2 aP; varying vec2 vU; void main() { vU = aP * 0.5 + 0.5; gl_Position = vec4(aP, 0.0, 1.0); }";
+const COPY_F: &str = "varying vec2 vU; uniform sampler2D uT; void main() { gl_FragColor = vec4(texture2D(uT, vU).rgb, 1.0); }";
+
+/// Out of focus: a disc of samples in which bright ones weigh more.
+fn blur_shader(taps: usize) -> String {
+    let mut s = String::from("varying vec2 vU; uniform sampler2D uT; uniform vec2 uR; vec4 sum; void tap(vec2 o) { vec3 c = texture2D(uT, vU + o * uR).rgb; float l = dot(c, vec3(0.3, 0.6, 0.1)); float w = 0.35 + 2.4 * l * l * l * l; sum += vec4(c * w, w); } void main() { sum = vec4(0.0);");
+    for i in 0..taps {
+        let (r, a) = (((i as f32 + 0.5) / taps as f32).sqrt(), i as f32 * 2.399_963);
+        s += &format!("tap(vec2({:.4}, {:.4}));", r * a.cos(), r * a.sin());
+    }
+    s + " gl_FragColor = vec4(sum.rgb / sum.a, 1.0); }"
+}
+
+const LIFE_V: &str = "
+attribute vec3 aP; attribute vec4 aN; attribute vec4 aC; uniform mat4 uVP; varying vec4 vN; varying vec3 vC; varying vec3 vP;
+void main() { vN = aN; vC = aC.rgb * aC.rgb; vP = aP; gl_Position = uVP * vec4(aP, 1.0); }";
+const LIFE_F: &str = "
+varying vec4 vN; varying vec3 vC; varying vec3 vP;
+uniform samplerCube uSoft; uniform vec3 uSun; uniform vec3 uSunDir; uniform vec3 uEye;
+void main() {
+  vec3 n = normalize(vN.xyz);
+  vec3 v = normalize(vP - uEye);
+  if (dot(n, v) > 0.0) n = -n;
+  float s = dot(n, uSunDir);
+  vec3 l = open(textureCube(uSoft, n).rgb) + uSun * max(s, 0.0);
+  /* Light through fur, wings and leaves. */
+  float k = 1.0 + dot(n, v);
+  l += uSun * (0.35 * k * k * max(dot(v, uSunDir) * 0.5 + 0.5, 0.0) + max(-s, 0.0) * vN.w);
+  gl_FragColor = vec4(show(vC * (l * (1.0 - 0.5 * vN.w) + vN.w * 0.9)), 1.0);
+}";
+
 const GLOW_V: &str = "
 attribute vec3 aP; attribute vec2 aU; attribute vec4 aC;
 uniform mat4 uVP; varying vec2 vU; varying vec4 vC;
@@ -166,19 +214,21 @@ void main() {
   gl_FragColor = vC * d;
 }";
 
-const LAYOUT_HALL: [(i32, u32, bool); 5] = [(3, glow::FLOAT, false), (4, glow::BYTE, true), (2, glow::FLOAT, false), (2, glow::UNSIGNED_SHORT, true), (4, glow::UNSIGNED_BYTE, true)];
+const LAYOUT_ROOM: [(i32, u32, bool); 5] = [(3, glow::FLOAT, false), (4, glow::BYTE, true), (2, glow::FLOAT, false), (2, glow::UNSIGNED_SHORT, true), (4, glow::UNSIGNED_BYTE, true)];
 const LAYOUT_VASE: [(i32, u32, bool); 3] = [(3, glow::FLOAT, false), (4, glow::BYTE, true), (2, glow::FLOAT, false)];
+const LAYOUT_LIFE: [(i32, u32, bool); 3] = [(3, glow::FLOAT, false), (4, glow::BYTE, true), (4, glow::UNSIGNED_BYTE, true)];
+const LAYOUT_DOME: [(i32, u32, bool); 3] = [(3, glow::FLOAT, false), (2, glow::FLOAT, false), (3, glow::FLOAT, false)];
 const LAYOUT_GLOW: [(i32, u32, bool); 3] = [(3, glow::FLOAT, false), (2, glow::FLOAT, false), (4, glow::UNSIGNED_BYTE, true)];
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct HallVertex { p: [f32; 3], n: [i8; 4], t: [f32; 2], m: [u16; 2], c: [u8; 4] }
+struct RoomVertex { p: [f32; 3], n: [i8; 4], t: [f32; 2], m: [u16; 2], c: [u8; 4] }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct GlowVertex { p: [f32; 3], u: [f32; 2], c: [u8; 4] }
 
-struct Time { map: glow::Texture, vase: glow::Texture, water: glow::Texture, soft: glow::Texture }
+struct Time { map: glow::Texture, vase: glow::Texture, room: glow::Texture, soft: glow::Texture }
 
 /// How the clay looks right now.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -210,7 +260,7 @@ impl Look {
 }
 
 /// A vase on the graphics card.
-pub struct Model { buffer: Buffer, parts: i32, paint: glow::Texture, mesh: Mesh, pub canvas: Canvas }
+pub struct Model { buffer: Buffer, parts: i32, paint: glow::Texture, cut: Option<glow::Texture>, mesh: Mesh, pub canvas: Canvas }
 
 impl Model {
     pub fn new(gl: &Gl) -> Model {
@@ -218,14 +268,62 @@ impl Model {
         unsafe {
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
         }
-        Model { buffer: Buffer::new(gl), parts: 0, paint, mesh: Mesh::default(), canvas: Canvas::new() }
+        Model { buffer: Buffer::new(gl), parts: 0, paint, cut: None, mesh: Mesh::default(), canvas: Canvas::new() }
     }
     pub fn shape(&mut self, gl: &Gl, v: &Vase) {
         v.mesh(&mut self.mesh);
         self.buffer.fill(gl, &self.mesh.v, &self.mesh.i, glow::DYNAMIC_DRAW);
         self.parts = self.mesh.parts as i32;
     }
+    /// The turning head, with rings and smears of old clay so that one sees it turn.
+    pub fn wheel(gl: &Gl) -> Model {
+        let mut m = Model::new(gl);
+        vase::wheel(&mut m.mesh);
+        m.buffer.fill(gl, &m.mesh.v, &m.mesh.i, glow::STATIC_DRAW);
+        m.parts = m.mesh.parts as i32;
+        let n = SIZE;
+        let (soft, thin) = (noise(n, 8, 4, 61), noise(n, 32, 3, 62));
+        for y in 0..n { for x in 0..n {
+            let i = y * n + x;
+            let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
+            // Radius on top: 1 at the edge, 0 in the middle.
+            let r = 1.0 - (v - 0.5) * 2.0;
+            let mut c = [0.70, 0.66, 0.60].map(|c: f32| c * (0.92 + 0.16 * thin[i]));
+            if v > 0.5 {
+                let ring = ((r * 9.0).fract() - 0.5).abs();
+                let line = ((0.055 - (0.5 - ring)) / 0.03).clamp(0.0, 1.0);
+                c = c.map(|c| c * (1.0 - 0.42 * line));
+                // Slip thrown outwards by the turning, in uneven tongues.
+                let arms = soft[((r * 200.0) as usize % n) * n + (x + (r * 150.0) as usize) % n];
+                let wet = ((arms - 0.40 - 0.24 * (r - 0.42).abs()) / 0.07).clamp(0.0, 1.0);
+                c = [0, 1, 2].map(|k| c[k] + ([0.47, 0.34, 0.26][k] * (0.9 + 0.25 * thin[i]) - c[k]) * wet * 0.85);
+                for (au, ar, s) in [(0.13f32, 0.90f32, 0.012f32), (0.63, 0.90, 0.012)] {
+                    let d = (((u - au) * r * TAU * 0.5).powi(2) + ((r - ar) * 0.5).powi(2)).sqrt();
+                    if d < s { c = [0.10, 0.08, 0.07]; }
+                }
+            } else {
+                c = [0.40, 0.31, 0.25].map(|c: f32| c * (0.85 + 0.3 * soft[i]));
+            }
+            for k in 0..3 { m.canvas.px[i * 4 + k] = (c[k].clamp(0.0, 1.0) * 255.0) as u8; }
+            m.canvas.px[i * 4 + 3] = 255;
+        } }
+        m.canvas.dirty = Some((0, SIZE));
+        m
+    }
+    /// Everything about a vase at once.
+    pub fn dress(&mut self, gl: &Gl, v: &Vase) {
+        self.canvas.shape(v);
+        self.canvas.redraw(&v.coat);
+        self.canvas.carve(&v.carve);
+        self.shape(gl, v);
+    }
     pub fn upload(&mut self, gl: &Gl) {
+        if self.canvas.fresh {
+            self.canvas.fresh = false;
+            if let Some(t) = self.cut.take() { unsafe { gl.delete_texture(t) } }
+            self.cut = Some(texture(gl, SIZE, SIZE, 4, Some(&self.canvas.carved), Wrap::Repeat, true));
+            unsafe { gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32); }
+        }
         let Some((a, b)) = self.canvas.dirty.take() else { return };
         bind(gl, 0, Some(self.paint));
         unsafe {
@@ -235,7 +333,7 @@ impl Model {
     }
 }
 
-/// Everything about how to look at the hall.
+/// Everything about how to look at the room.
 #[derive(Clone, Copy)]
 pub struct View { pub eye: Vec3, pub at: Vec3, pub fov: f32, pub aspect: f32, /// Moves the picture on the screen, in halves of it.
     pub shift: [f32; 2] }
@@ -259,24 +357,42 @@ impl View {
 }
 
 pub struct Scene {
-    hall: [Option<Program>; 4],
-    water: Program,
+    walls: [Option<Program>; 2],
+    ground: Option<Program>,
     vase: Program,
     glow: Program,
-    body: Vec<(Buffer, bool)>,
-    pool: Buffer,
+    dome: Program,
+    life: Program,
+    blur: [Option<Program>; 2],
+    copy: Program,
+    body: Vec<(Buffer, Skin, Place, bool)>,
+    /// Which places have been built.
+    built: [bool; 2],
     lights: Buffer,
-    times: [Option<Time>; 2],
-    fire: Option<glow::Texture>,
+    moving: Buffer,
+    sphere: [Option<Buffer>; 2],
+    screen: Buffer,
+    wheel: Option<Model>,
+    times: [[Option<Time>; 2]; 2],
+    /// Landscape and its cover, wind and water, by day and by night.
+    views: [Option<[glow::Texture; 2]>; 2],
+    cloud: glow::Texture,
+    /// The background and its blurred copy.
+    far: Option<[Target; 2]>,
     tile: glow::Texture,
     rough: glow::Texture,
     plaster: glow::Texture,
-    wave: glow::Texture,
-    caustic: glow::Texture,
+    wood: glow::Texture,
+    wall: glow::Texture,
+    bark: glow::Texture,
     pub good: bool,
     pub night: bool,
+    pub place: Place,
     pub time: f32,
-    pub heat: f32,
+    /// How far the clouds have moved.
+    pub drift: f32,
+    /// Colour of all light, for the hours which fly by while a vase is baked.
+    pub tint: Vec3,
 }
 
 fn normals(n: usize, height: impl Fn(usize, usize) -> f32, k: f32) -> Vec<[f32; 2]> {
@@ -326,6 +442,58 @@ fn cells(n: usize, count: usize, seed: u64) -> Vec<(f32, f32)> {
     }).collect()
 }
 
+/// Bark of a spruce: flat scales, longer than wide.
+fn bark_texture(gl: &Gl) -> glow::Texture {
+    let n = 512;
+    let (soft, thin) = (noise(n, 6, 4, 71), noise(n, 48, 3, 72));
+    let scales = cells(n, 11, 73);
+    let look: Vec<(f32, f32)> = (0..n * n).map(|i| {
+        let q = scales[i];
+        let k = ((q.1 - q.0) / 0.34).clamp(0.0, 1.0);
+        let k = k * k * (3.0 - 2.0 * k);
+        (k * 3.4 + thin[i] * 2.2 + soft[i] * 2.0, (0.42 + 0.40 * k) * (0.62 + 0.75 * thin[i]) * (0.80 + 0.4 * soft[i]))
+    }).collect();
+    let nm = normals(n, |x, y| look[y * n + x].0, 0.8);
+    let data: Vec<u8> = (0..n * n).flat_map(|i| [nm[i][0], nm[i][1], look[i].1 * (1.0 + (nm[i][0] - 0.5) * 0.5 + (nm[i][1] - 0.5) * 0.5), 0.2].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8)).collect();
+    texture(gl, n, n, 4, Some(&data), Wrap::Repeat, true)
+}
+
+/// Whitewashed bricks.
+fn wall_texture(gl: &Gl) -> glow::Texture {
+    let n = 512;
+    let (soft, thin) = (noise(n, 8, 4, 91), noise(n, 64, 2, 92));
+    let mut r = Rng::new(5);
+    let tint: Vec<f32> = (0..64).map(|_| r.range(0.0, 1.0)).collect();
+    // Height and shade.
+    let look: Vec<(f32, f32)> = (0..n * n).map(|i| {
+        let (x, y) = (i % n, i / n);
+        let row = y / 64;
+        let sx = (x + if row % 2 == 1 { 64 } else { 0 }) % n;
+        let (u, v) = ((sx % 128) as f32 + 0.5, (y % 64) as f32 + 0.5);
+        let e = u.min(128.0 - u).min(v.min(64.0 - v)) + (soft[i] - 0.5) * 3.0;
+        let k = ((e - 2.0) / 6.0).clamp(0.0, 1.0);
+        let k = k * k * (3.0 - 2.0 * k);
+        (k * 2.2 + soft[i] * 1.6 + thin[i] * 0.4, 0.90 + 0.09 * k + (tint[row * 4 + sx / 128] - 0.5) * 0.035)
+    }).collect();
+    let nm = normals(n, |x, y| look[y * n + x].0, 0.8);
+    let data: Vec<u8> = (0..n * n).flat_map(|i| [nm[i][0], nm[i][1], look[i].1 * 0.8 * (1.0 + (nm[i][0] - 0.5) * 0.35 + (nm[i][1] - 0.5) * 0.45), 0.6].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8)).collect();
+    texture(gl, n, n, 4, Some(&data), Wrap::Repeat, true)
+}
+
+/// Clouds, their light, and stars in the last colour.
+fn cloud_texture(gl: &Gl) -> glow::Texture {
+    let [w, h] = nature::CLOUDS;
+    let mut data: Vec<u8> = nature::clouds().iter().flat_map(|c| [(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, 0]).collect();
+    let mut r = Rng::new(41);
+    for _ in 0..420 {
+        let (x, y) = (r.below(w), r.below(h));
+        data[(y * w + x) * 3 + 2] = (90.0 + 165.0 * r.unit().powi(3)) as u8;
+    }
+    let t = texture(gl, w, h, 3, Some(&data), Wrap::Repeat, true);
+    unsafe { gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32); }
+    t
+}
+
 impl Scene {
     pub fn new(gl: &Gl) -> Result<Scene, String> {
         // Eight by eight tiles with rounded edges and dull joints.
@@ -358,19 +526,41 @@ impl Scene {
             [nm[i][0], nm[i][1], c, (a[i] * 0.5 + b[i] * 0.55).clamp(0.0, 1.0)].map(|v| (v * 255.0) as u8)
         }).collect();
         let rough = texture(gl, n, n, 4, Some(&data), Wrap::Repeat, true);
-        let data: Vec<u8> = (0..n * n).flat_map(|i| [nm[i][0], nm[i][1], 0.70 + 0.16 * a[i], 0.5 + 0.5 * b[i]].map(|v| (v * 255.0) as u8)).collect();
+        let data: Vec<u8> = (0..n * n).flat_map(|i| [0.5 + (nm[i][0] - 0.5) * 0.35, 0.5 + (nm[i][1] - 0.5) * 0.35, 0.75 + 0.05 * a[i], 0.5 + 0.5 * b[i]].map(|v| (v * 255.0) as u8)).collect();
         let plaster = texture(gl, n, n, 4, Some(&data), Wrap::Repeat, true);
-        let w = noise(n, 5, 4, 77);
-        let nm = normals(n, |x, y| w[y * n + x] * 11.0, 1.0);
-        let data: Vec<u8> = nm.iter().flat_map(|q| [q[0], q[1], 0.5].map(|v| (v * 255.0) as u8)).collect();
-        let wave = texture(gl, n, n, 3, Some(&data), Wrap::Repeat, true);
-        let c = cells(n, 6, 12);
-        let data: Vec<u8> = c.iter().map(|d| ((1.0 - (d.1 - d.0) * 1.5).clamp(0.0, 1.0).powi(3) * 255.0) as u8).collect();
-        let caustic = texture(gl, n, n, 1, Some(&data), Wrap::Repeat, true);
+        // Four planks side by side, each with its own grain and shade.
+        let n = 512;
+        let (soft, thin) = (noise(n, 8, 3, 51), noise(n, 32, 3, 52));
+        let mut r = Rng::new(17);
+        let plank: Vec<[f32; 3]> = (0..4).map(|_| [r.range(0.94, 1.0), r.unit(), r.range(0.0, 1.0)]).collect();
+        let grain = |x: usize, y: usize| {
+            let q = plank[x / 128];
+            // Stretched along the plank, and bent a little by slow noise.
+            let y = y + (q[1] * n as f32) as usize;
+            let bend = soft[(y / 4 % n) * n + x] * 26.0;
+            let fine = thin[(y / 8 % n) * n + (x * 4 + bend as usize) % n];
+            let ring = (((x % 128) as f32 * 0.16 + bend * 0.9 + q[2] * 9.0).sin() * 0.5 + 0.5).powi(2);
+            (fine - 0.44) * 1.1 + ring * 0.22
+        };
+        let gap = |x: usize, y: usize| {
+            let v = (x % 128) as f32 + 0.5;
+            let end = ((y + (plank[x / 128][2] * n as f32) as usize) % n) as f32 + 0.5;
+            ((v.min(128.0 - v).min(end.min(n as f32 - end)) - 0.4) / 2.2).clamp(0.0, 1.0)
+        };
+        let nm = normals(n, |x, y| gap(x, y) * 0.9 + grain(x, y) * 0.12, 1.0);
+        let data: Vec<u8> = (0..n * n).flat_map(|i| {
+            let (x, y) = (i % n, i / n);
+            let (g, j) = (grain(x, y), gap(x, y));
+            let shade = (0.82 - 0.17 * g) * plank[x / 128][0] * (0.66 + 0.34 * j);
+            [nm[i][0], nm[i][1], shade, j * (0.75 - 0.5 * g)].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8)
+        }).collect();
+        let wood = texture(gl, n, n, 4, Some(&data), Wrap::Repeat, true);
+        let wall = wall_texture(gl);
+        let bark = bark_texture(gl);
         // Floors are seen at a flat angle.
         unsafe {
             if gl.supported_extensions().contains("GL_EXT_texture_filter_anisotropic") {
-                for t in [tile, rough] {
+                for t in [tile, rough, wood, wall, bark] {
                     gl.bind_texture(glow::TEXTURE_2D, Some(t));
                     gl.tex_parameter_f32(glow::TEXTURE_2D, 0x84FE, 4.0);
                 }
@@ -379,46 +569,47 @@ impl Scene {
 
         let range = format!("#define RANGE {RANGE:.1}");
         let make = |v: &str, f: &str, a: &[&str]| Program::new(gl, &range, v, &format!("{TONE}{f}"), a);
-        let mut s = Scene {
-            hall: [None, None, None, None],
-            water: make(WATER_V, WATER_F, &["aP"])?,
+        let mut screen = Buffer::new(gl);
+        screen.fill(gl, &[[-1.0f32, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]], &[0, 1, 2, 0, 2, 3], glow::STATIC_DRAW);
+        let dome = format!("{range}\n#define EYE vec3({:.3}, {:.3}, {:.3})", nature::EYE.x, nature::EYE.y, nature::EYE.z);
+        Ok(Scene {
+            walls: [None, None], ground: None,
+            dome: Program::new(gl, &dome, DOME_V, &format!("{TONE}{DOME_F}"), &["aP", "aU", "aC"])?,
+            life: make(LIFE_V, LIFE_F, &["aP", "aN", "aC"])?,
+            copy: Program::new(gl, "", FLAT_V, COPY_F, &["aP"])?,
+            blur: [None, None], built: [false; 2], moving: Buffer::new(gl), sphere: [None, None], screen, wheel: None, views: [None, None], cloud: cloud_texture(gl), far: None,
+            place: Place::Meadow, drift: 0.0, tint: Vec3::ONE,
             vase: make(VASE_V, VASE_F, &["aP", "aN", "aU"])?,
             glow: Program::new(gl, "", GLOW_V, GLOW_F, &["aP", "aU", "aC"])?,
-            body: Vec::new(), pool: Buffer::new(gl), lights: Buffer::new(gl), times: [None, None], fire: None,
-            tile, rough, plaster, wave, caustic, good: true, night: false, time: 0.0, heat: 0.0,
-        };
-        s.build(gl);
-        Ok(s)
+            body: Vec::new(), lights: Buffer::new(gl), times: [[None, None], [None, None]],
+            tile, rough, plaster, wood, wall, bark, good: true, night: false, time: 0.0,
+        })
     }
 
     fn build(&mut self, gl: &Gl) {
-        let room = Room::new();
-        for tiled in [true, false] {
-            let mut v: Vec<HallVertex> = Vec::new();
+        let place = self.place;
+        if std::mem::replace(&mut self.built[place as usize], true) { return }
+        let room = Room::new(place);
+        for (skin, near) in [Skin::Tile, Skin::Plaster, Skin::Wood, Skin::Wall, Skin::Ground, Skin::Bark].into_iter().flat_map(|s| [(s, false), (s, true)]) {
+            let mut v: Vec<RoomVertex> = Vec::new();
             let mut i: Vec<u16> = Vec::new();
-            for p in room.patches.iter().filter(|p| p.mat.tiled() == tiled) {
+            for p in room.patches.iter().filter(|p| p.mat.skin() == skin && p.near == near && p.mat != Mat::Head) {
                 if v.len() + p.p.len() > 65_000 {
                     let mut b = Buffer::new(gl);
                     b.fill(gl, &v, &i, glow::STATIC_DRAW);
-                    self.body.push((b, tiled));
+                    self.body.push((b, skin, place, near));
                     v.clear();
                     i.clear();
                 }
                 let first = v.len();
                 let a = p.mat.albedo();
                 let k = p.mat.repeat();
-                let wet = match p.mat { Mat::Pool => 1.0, Mat::Plaster => 0.55, Mat::Tile => 0.3, _ => 0.0 };
                 for (j, q) in p.p.iter().enumerate() {
                     let m = Room::texel(p, (j % (p.nu + 1)) as f32 / p.nu as f32, (j / (p.nu + 1)) as f32 / p.nv as f32) / LIGHTMAP as f32;
-                    // Behind the great arch the sky grows deeper upwards.
-                    let up = ((q.y - 0.9) / 2.2).clamp(0.0, 1.0);
-                    let a = if p.mat == Mat::End { vec3(0.44, 0.45, 0.42).lerp(vec3(0.12, 0.25, 0.42), up) } else { a };
                     let n = p.n[j] * 127.0;
-                    // The play of light fades away from the water.
-                    let near = 1.0 - (((q.z + 4.7).abs() - 3.0) / 3.0).clamp(0.0, 1.0);
-                    let t = if p.mat == Mat::Kiln { p.t[j] / vec2(1.5, 0.62) } else { p.t[j] / k };
-                    v.push(HallVertex {
-                        p: q.to_array(), n: [n.x as i8, n.y as i8, n.z as i8, (wet * near * 127.0) as i8], t: t.to_array(),
+                    let t = if p.mat == Mat::Kiln { p.t[j] / vec2(1.5, 0.62) } else if p.mat == Mat::Wall { p.t[j] / vec2(0.96, 0.60) } else if p.mat == Mat::Plank { p.t[j] / vec2(k, 2.6) } else if p.mat == Mat::Bark { p.t[j] / 0.5 } else { p.t[j] / k };
+                    v.push(RoomVertex {
+                        p: q.to_array(), n: [n.x as i8, n.y as i8, n.z as i8, 0], t: t.to_array(),
                         m: [m.x, m.y].map(|v| (v * 65535.0).round() as u16),
                         c: [a.x.sqrt(), a.y.sqrt(), a.z.sqrt(), p.mat.gloss()].map(|v| (v * 255.0) as u8),
                     });
@@ -430,100 +621,231 @@ impl Scene {
                     i.extend([k, k + 1, k + w + 1, k, k + w + 1, k + w]);
                 } }
             }
+            if i.is_empty() { continue }
             let mut b = Buffer::new(gl);
             b.fill(gl, &v, &i, glow::STATIC_DRAW);
-            self.body.push((b, tiled));
+            self.body.push((b, skin, place, near));
         }
-        let [x0, x1, z0, z1] = room::POOL;
-        let y = room::WATER;
-        self.pool.fill(gl, &[[x0, y, z1], [x1, y, z1], [x1, y, z0], [x0, y, z0]], &[0, 1, 2, 0, 2, 3], glow::STATIC_DRAW);
     }
 
-    /// Loads the light of day or night, which takes a moment.
+    /// Loads the light of a place by day or night, which takes a moment.
     pub fn prepare(&mut self, gl: &Gl, night: bool) {
-        let k = usize::from(night);
-        if self.times[k].is_some() { return }
-        macro_rules! file { ($n:literal) => { [include_bytes!(concat!("../assets/light/day", $n, ".webp")).as_slice(), include_bytes!(concat!("../assets/light/night", $n, ".webp")).as_slice()][k] } }
-        // The large picture is unpacked while the small ones are.
-        let files = [file!(""), file!("_vase"), file!("_water"), file!("_soft")];
-        let got: Vec<_> = std::thread::scope(|s| files.map(|f| s.spawn(move || decode(f))).into_iter().map(|h| h.join().expect("light")).collect());
-        self.times[k] = Some(Time {
-            map: texture(gl, got[0].0, got[0].1, 3, Some(&got[0].2), Wrap::Clamp, false),
-            vase: cube(gl, got[1].0, &got[1].2, true),
-            water: cube(gl, got[2].0, &got[2].2, true),
-            soft: cube(gl, got[3].0, &got[3].2, false),
-        });
+        self.build(gl);
+        let (p, k) = (self.place as usize, usize::from(night));
+        macro_rules! pick { ($a:literal, $b:literal, $n:literal) => { [
+            [include_bytes!(concat!("../assets/light/", $a, "_day", $n, ".webp")).as_slice(), include_bytes!(concat!("../assets/light/", $a, "_night", $n, ".webp")).as_slice()],
+            [include_bytes!(concat!("../assets/light/", $b, "_day", $n, ".webp")).as_slice(), include_bytes!(concat!("../assets/light/", $b, "_night", $n, ".webp")).as_slice()],
+        ][p][k] } }
+        let mut files: Vec<&'static [u8]> = Vec::new();
+        let light = self.times[p][k].is_none();
+        let view = self.views[k].is_none();
+        if light { files.extend([pick!("meadow", "workshop", ""), pick!("meadow", "workshop", "_vase"), pick!("meadow", "workshop", "_room"), pick!("meadow", "workshop", "_soft")]); }
+        if view { files.extend([[include_bytes!("../assets/light/day_view.webp").as_slice(), include_bytes!("../assets/light/night_view.webp").as_slice()][k], [include_bytes!("../assets/light/day_mask.webp").as_slice(), include_bytes!("../assets/light/night_mask.webp").as_slice()][k]]); }
+        if files.is_empty() { return }
+        // The large pictures are unpacked at the same time.
+        let mut got: Vec<_> = std::thread::scope(|s| files.iter().map(|f| s.spawn(move || decode(f))).collect::<Vec<_>>().into_iter().map(|h| h.join().expect("light")).collect());
+        if view {
+            let m = got.pop().unwrap();
+            let v = got.pop().unwrap();
+            self.views[k] = Some([v, m].map(|t| texture(gl, t.0, t.1, 3, Some(&t.2), Wrap::Clamp, false)));
+        }
+        if light {
+            self.times[p][k] = Some(Time {
+                map: texture(gl, got[0].0, got[0].1, 3, Some(&got[0].2), Wrap::Clamp, false),
+                vase: cube(gl, got[1].0, &got[1].2, true),
+                room: cube(gl, got[2].0, &got[2].2, true),
+                soft: cube(gl, got[3].0, &got[3].2, false),
+            });
+        }
     }
 
-    fn exposure(&self) -> f32 {
-        if self.night { 0.95 } else { 0.62 }
+    fn exposure(&self) -> Vec3 {
+        self.tint * if self.night { 1.05 } else { 0.62 }
     }
 
-    pub fn draw(&mut self, gl: &Gl, view: &View) {
+    /// Where the light comes from and how strong it is.
+    fn sun(&self) -> (Vec3, Vec3) {
+        match (self.place, self.night) {
+            (Place::Meadow, false) => (nature::SUN.normalize(), nature::SUN_COLOR * 0.72),
+            (Place::Meadow, true) => (vec3(-0.35, 0.62, -0.70).normalize(), vec3(0.62, 0.42, 0.22)),
+            (_, false) => (room::SUN.normalize(), room::SUN_COLOR * 0.5),
+            _ => (vec3(0.75, 0.55, -0.6).normalize(), vec3(0.55, 0.32, 0.14)),
+        }
+    }
+
+    fn sky(&mut self, gl: &Gl, view: &View) {
+        let k = usize::from(self.night);
+        if self.sphere[k].is_none() {
+            let (n, m) = (40usize, 26usize);
+            let (lo, hi) = (nature::LOW, nature::HIGH + 0.35);
+            let mut v: Vec<[f32; 8]> = Vec::new();
+            for y in 0..=m { for x in 0..=n {
+                let (az, el) = ((x as f32 / n as f32 * 2.0 - 1.0) * nature::WIDE * 1.25, lo + (hi - lo) * y as f32 / m as f32);
+                let c = nature::sky(nature::direction(az, el), self.night);
+                v.push([az, el, 0.0, az / nature::WIDE * 0.5 + 0.5, (el - nature::HIGH) / (nature::LOW - nature::HIGH), c.x, c.y, c.z]);
+            } }
+            let w = n as u16 + 1;
+            let i: Vec<u16> = (0..m as u16).flat_map(|y| (0..n as u16).flat_map(move |x| { let k = y * w + x; [k, k + 1, k + w + 1, k, k + w + 1, k + w] })).collect();
+            let mut b = Buffer::new(gl);
+            b.fill(gl, &v, &i, glow::STATIC_DRAW);
+            self.sphere[k] = Some(b);
+        }
+        let [v, m] = self.views[k].unwrap();
+        let p = &self.dome;
+        p.bind(gl);
+        p.m(gl, "uVP", &view.matrix());
+        p.v3(gl, "uExp", self.exposure());
+        p.f(gl, "uTime", self.time);
+        p.f(gl, "uDrift", self.drift.fract());
+        p.v3(gl, "uDark", nature::cloud_color(0.0, self.night));
+        p.v3(gl, "uBright", nature::cloud_color(1.0, self.night));
+        let (a, e) = nature::angles(nature::MOON.normalize());
+        p.v3(gl, "uMoon", [a, e, 0.026]);
+        p.f(gl, "uStars", if self.night { 1.6 } else { 0.0 });
+        for (i, (n, t)) in [("uView", v), ("uMask", m), ("uCloud", self.cloud)].into_iter().enumerate() {
+            p.i(gl, n, i as i32);
+            bind(gl, i as u32, Some(t));
+        }
+        let b = self.sphere[k].as_ref().unwrap();
+        b.bind(gl, &LAYOUT_DOME);
+        b.draw(gl, 0, b.count);
+    }
+
+    fn solid(&mut self, gl: &Gl, view: &View, near: bool) {
+        let kind = usize::from(self.good);
+        if self.walls[kind].is_none() {
+            let d = format!("#define RANGE {RANGE:.1}\n{}", if self.good { "#define HQ" } else { "" });
+            self.walls[kind] = Some(Program::new(gl, &d, ROOM_V, &format!("{TONE}{ROOM_F}"), &["aP", "aN", "aT", "aM", "aC"]).unwrap_or_else(|e| panic!("{e}")));
+        }
+        let t = self.times[self.place as usize][usize::from(self.night)].as_ref().unwrap();
+        // Outdoors the reflected surroundings are far away.
+        let (lo, hi) = if self.place == Place::Meadow { (vec3(-40.0, 0.0, -40.0), vec3(40.0, 40.0, 40.0)) } else { (vec3(-room::HALF, 0.0, room::BACK), vec3(room::HALF, room::TOP, room::FRONT)) };
+        let p = self.walls[kind].as_ref().unwrap();
+        p.bind(gl);
+        p.m(gl, "uVP", &view.matrix());
+        p.v3(gl, "uExp", self.exposure());
+        p.v3(gl, "uEye", view.eye);
+        p.v3(gl, "uLo", lo);
+        p.v3(gl, "uHi", hi);
+        p.v3(gl, "uProbe", room::VIEW_ROOM);
+        for (n, i) in [("uMap", 0), ("uTile", 1), ("uEnv", 3)] { p.i(gl, n, i); }
+        bind(gl, 0, Some(t.map));
+        bind_cube(gl, 3, Some(t.room));
+        for (b, skin, place, front) in &self.body {
+            if *place != self.place || *front != near { continue }
+            bind(gl, 1, Some(match skin { Skin::Tile => self.tile, Skin::Plaster => self.plaster, Skin::Wood => self.wood, Skin::Wall => self.wall, Skin::Bark => self.bark, Skin::Ground => continue }));
+            b.bind(gl, &LAYOUT_ROOM);
+            b.draw(gl, 0, b.count);
+        }
+        if near || self.place != Place::Meadow { return }
+        if self.ground.is_none() {
+            let e = nature::EYE;
+            let d = format!("#define RANGE {RANGE:.1}\n#define HQ\n#define GROUND vec3({:.3}, {:.3}, {:.3})\n#define WIDE {:.4}\n#define HIGH {:.4}\n#define LOW ({:.4})", e.x, e.y, e.z, nature::WIDE, nature::HIGH, nature::LOW);
+            self.ground = Some(Program::new(gl, &d, ROOM_V, &format!("{TONE}{ROOM_F}"), &["aP", "aN", "aT", "aM", "aC"]).unwrap_or_else(|e| panic!("{e}")));
+        }
+        let p = self.ground.as_ref().unwrap();
+        p.bind(gl);
+        p.m(gl, "uVP", &view.matrix());
+        p.v3(gl, "uExp", self.exposure());
+        p.i(gl, "uMap", 0);
+        p.i(gl, "uTile", 1);
+        // Light where nothing stands in the way; at night the bulbs add theirs.
+        p.f(gl, "uOpen", if self.night { 0.30 } else { 0.90 });
+        p.v3(gl, "uWarm", if self.night { vec3(0.085, 0.080, 0.032) } else { Vec3::ZERO });
+        bind(gl, 1, Some(self.views[usize::from(self.night)].unwrap()[0]));
+        for (b, skin, place, _) in &self.body {
+            if *place != self.place || *skin != Skin::Ground { continue }
+            b.bind(gl, &LAYOUT_ROOM);
+            b.draw(gl, 0, b.count);
+        }
+    }
+
+    fn living(&mut self, gl: &Gl, view: &View, life: &Life) {
+        let (dir, sun) = self.sun();
+        self.moving.fill(gl, &life.shapes.v, &life.shapes.i, glow::DYNAMIC_DRAW);
+        let t = self.times[self.place as usize][usize::from(self.night)].as_ref().unwrap();
+        let p = &self.life;
+        p.bind(gl);
+        p.m(gl, "uVP", &view.matrix());
+        p.v3(gl, "uExp", self.exposure());
+        p.v3(gl, "uEye", view.eye);
+        p.v3(gl, "uSunDir", dir);
+        p.v3(gl, "uSun", sun * if self.night { 0.35 } else { 0.8 });
+        p.i(gl, "uSoft", 2);
+        bind_cube(gl, 2, Some(t.soft));
+        self.moving.bind(gl, &LAYOUT_LIFE);
+        self.moving.draw(gl, 0, self.moving.count);
+    }
+
+    /// Everything around the vase. `soft` is how far it is out of focus.
+    pub fn draw(&mut self, gl: &Gl, view: &View, size: (i32, i32), to: Option<glow::Framebuffer>, life: &mut Life, soft: f32) {
         self.prepare(gl, self.night);
-        let hot = self.heat > 0.004;
-        if hot && self.fire.is_none() {
-            let f = decode(include_bytes!("../assets/light/fire.webp"));
-            self.fire = Some(texture(gl, f.0, f.1, 3, Some(&f.2), Wrap::Clamp, false));
+        life.build(self.place, self.night, self.time / 60.0);
+        // Half as large, on slow phones a third.
+        let k = if self.good { 0.5 } else { 0.36 };
+        let (w, h) = (((size.0 as f32 * k) as i32).clamp(16, 1400), ((size.1 as f32 * k) as i32).clamp(16, 1400));
+        if self.far.as_ref().is_none_or(|f| (f[0].w, f[0].h) != (w, h)) {
+            if let Some(f) = self.far.take() { f.iter().for_each(|t| t.free(gl)); }
+            self.far = Target::new(gl, w, h).zip(Target::new(gl, w, h)).map(|(a, b)| [a, b]);
         }
-        let kind = usize::from(self.good) + 2 * usize::from(hot);
-        if self.hall[kind].is_none() {
-            let d = format!("#define RANGE {RANGE:.1}\n{}\n{}", if self.good { "#define HQ" } else { "" }, if hot { "#define FIRE" } else { "" });
-            self.hall[kind] = Some(Program::new(gl, &d, HALL_V, &format!("{TONE}{HALL_F}"), &["aP", "aN", "aT", "aM", "aC"]).unwrap_or_else(|e| panic!("{e}")));
-        }
-        let t = self.times[usize::from(self.night)].as_ref().unwrap();
-        let vp = view.matrix();
-        let (lo, hi) = (vec3(-room::HALF, -1.4, room::BACK), vec3(room::HALF, room::TOP, room::FRONT));
+        let into = self.far.as_ref().map(|f| [(f[0].fbo, f[0].t), (f[1].fbo, f[1].t)]);
         unsafe {
+            if let Some(f) = into {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(f[0].0));
+                gl.viewport(0, 0, w, h);
+                gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            }
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
             gl.depth_mask(true);
             gl.disable(glow::BLEND);
             gl.disable(glow::CULL_FACE);
-            let p = self.hall[kind].as_ref().unwrap();
-            p.bind(gl);
-            p.m(gl, "uVP", &vp);
-            p.f(gl, "uExp", self.exposure());
-            p.f(gl, "uTime", self.time);
-            p.v3(gl, "uCause", if self.night { [0.4, 1.7, 1.5] } else { [1.2, 1.25, 1.1] });
-            p.v3(gl, "uEye", view.eye);
-            p.v3(gl, "uLo", lo);
-            p.v3(gl, "uHi", hi);
-            p.v3(gl, "uProbe", room::VIEW_WATER);
-            for (i, n) in ["uMap", "uTile", "uCaustic", "uEnv", "uFireMap"].into_iter().enumerate() { p.i(gl, n, i as i32); }
-            bind(gl, 0, Some(t.map));
-            bind(gl, 2, Some(self.caustic));
-            bind_cube(gl, 3, Some(t.water));
-            if hot {
-                bind(gl, 4, self.fire);
-                let k = self.heat * (0.9 + 0.1 * (self.time * 9.0).sin() * (self.time * 5.3).cos());
-                p.v3(gl, "uFire", [1.0 * k, 0.42 * k, 0.12 * k]);
-            }
-            for (b, tiled) in &self.body {
-                bind(gl, 1, Some(if *tiled { self.tile } else { self.plaster }));
-                b.bind(gl, &LAYOUT_HALL);
-                b.draw(gl, 0, b.count);
-            }
-            // Water over the pool.
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-            let p = &self.water;
-            p.bind(gl);
-            p.m(gl, "uVP", &vp);
-            p.f(gl, "uExp", self.exposure());
-            p.f(gl, "uTime", self.time);
-            p.v3(gl, "uEye", view.eye);
-            p.v3(gl, "uLo", lo);
-            p.v3(gl, "uHi", hi);
-            p.v3(gl, "uProbe", room::VIEW_WATER);
-            p.v3(gl, "uDeep", if self.night { [0.02, 0.16, 0.15] } else { [0.16, 0.42, 0.36] });
-            p.i(gl, "uWave", 0);
-            p.i(gl, "uEnv", 3);
-            bind(gl, 0, Some(self.wave));
-            self.pool.bind(gl, &[(3, glow::FLOAT, false)]);
-            self.pool.draw(gl, 0, 6);
-            gl.disable(glow::BLEND);
         }
+        self.sky(gl, view);
+        unsafe { gl.clear(glow::DEPTH_BUFFER_BIT) };
+        self.solid(gl, view, false);
+        if let Some(at) = life.shadow(self.place) { self.shadow(gl, view, at, 0.10, 0.5); }
+        self.living(gl, view, life);
+        self.haze(gl, view);
+        if let Some(f) = into {
+            let q = usize::from(self.good);
+            if self.blur[q].is_none() { self.blur[q] = Some(Program::new(gl, "", FLAT_V, &blur_shader([9, 18][q]), &["aP"]).unwrap_or_else(|e| panic!("{e}"))); }
+            unsafe {
+                gl.disable(glow::DEPTH_TEST);
+                gl.depth_mask(false);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(f[1].0));
+            }
+            self.screen.bind(gl, &[(2, glow::FLOAT, false)]);
+            let p = self.blur[q].as_ref().unwrap();
+            p.bind(gl);
+            p.i(gl, "uT", 0);
+            // The same on every screen: a part of its shorter side.
+            let r = soft * 0.0105 * (size.0.min(size.1)) as f32;
+            p.v2(gl, "uR", [r / size.0 as f32, r / size.1 as f32]);
+            bind(gl, 0, Some(f[0].1));
+            self.screen.draw(gl, 0, 6);
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, to);
+                gl.viewport(0, 0, size.0, size.1);
+            }
+            self.copy.bind(gl);
+            self.copy.i(gl, "uT", 0);
+            bind(gl, 0, Some(f[1].1));
+            self.screen.draw(gl, 0, 6);
+            unsafe {
+                gl.enable(glow::DEPTH_TEST);
+                gl.depth_mask(true);
+            }
+        }
+        self.solid(gl, view, true);
+    }
+
+    /// The head of the wheel under the vase.
+    pub fn turning(&mut self, gl: &Gl, view: &View, angle: f32) {
+        let mut m = self.wheel.take().unwrap_or_else(|| Model::wheel(gl));
+        let v = Vase { coat: crate::paint::Coat { base: Some(crate::paint::Hue::new(0)), finish: 0, ..Default::default() }, ..Vase::lump() };
+        self.vase(gl, view, &mut m, &v, &Look::DONE, turn(vec3(0.0, room::HEAD, 0.0), angle), [1.0; 2], 0.0);
+        self.wheel = Some(m);
     }
 
     /// Soft shadow of the vase on its table.
@@ -534,9 +856,10 @@ impl Scene {
         for (dx, dz, w, l, k) in [(0.0, 0.0, 1.35, 1.35, 1.0), (0.32, 0.09, 1.35, 1.9, 0.75)] {
             let c = [0, 0, 0, (a as f32 * k) as u8];
             // The longer one points away from the sun.
-            let u = vec3(-room::SUN.x, 0.0, -room::SUN.z).normalize();
+            let d = self.sun().0;
+            let u = vec3(-d.x, 0.0, -d.z).normalize();
             let v = vec3(-u.z, 0.0, u.x);
-            let m = vec3(at.x + dx * r, y, at.z + dz * r);
+            let m = vec3(at.x, y, at.z) + u * (dx + dz * 0.3) * r;
             for (s, t) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
                 q.push(GlowVertex { p: (m + u * s * r * l + v * t * r * w).to_array(), u: [s, t], c });
             }
@@ -555,38 +878,61 @@ impl Scene {
                 q.push(GlowVertex { p: (p + side * s * r + up * t * r).to_array(), u: [s, t], c: [c[0], c[1], c[2], 0.0].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8) });
             }
         };
-        if self.heat > 0.01 {
-            let k = self.heat;
-            spot(room::KILN + vec3(-0.1, 0.4, 0.0), 1.0, [0.30 * k, 0.12 * k, 0.03 * k]);
-        }
-        if self.night {
-            for i in 0..5 {
-                for s in [-1.0, 1.0] { spot(vec3(s * 2.16, 2.05, -1.5 - 2.1 * i as f32), 0.62, [0.42, 0.25, 0.10]); }
-            }
-            spot(vec3(0.0, 1.8, room::BACK), 2.2, [0.16, 0.09, 0.03]);
-        } else {
-            spot(vec3(0.0, 1.9, room::BACK), 3.0, [0.20, 0.20, 0.16]);
-            if self.good {
-                let mut r = Rng::new(9);
-                for i in 0..34 {
-                    let (a, b, c) = (r.unit(), r.unit(), r.unit());
-                    let t = self.time * 0.02;
-                    let p = vec3(-2.2 + 4.0 * (a + t * (0.3 + b)).fract(), 0.7 + 1.8 * (b + (self.time * 0.05 + i as f32).sin() * 0.05), -4.5 + 5.6 * c);
-                    let k = 0.10 + 0.22 * (self.time * 0.6 + i as f32 * 2.0).sin().max(0.0);
-                    spot(p, 0.011, [k, k * 0.95, k * 0.8]);
+        let t = self.time;
+        let dim = self.tint.max_element().min(1.0);
+        match (self.place, self.night) {
+            (Place::Workshop, true) => for g in room::LAMPS { spot(g - Vec3::Y * 0.03, 0.6, [0.42, 0.25, 0.10]); },
+            (Place::Meadow, true) => {
+                for (i, g) in room::bulbs().enumerate() { let k = 1.0 + 0.12 * (t * 1.7 + i as f32 * 2.3).sin(); spot(g, 0.17, [0.75 * k, 0.45 * k, 0.17 * k]); spot(g, 0.60, [0.085 * k, 0.048 * k, 0.018 * k]); }
+                // Fireflies over the grass.
+                let mut r = Rng::new(15);
+                for i in 0..26 {
+                    let (a, b, c, d) = (r.unit(), r.unit(), r.unit(), r.unit() * TAU);
+                    let p = vec3(-3.4 + 6.8 * a + 0.5 * (t * 0.23 + d).sin(), 0.35 + 1.0 * b + 0.18 * (t * 0.41 + d * 2.0).sin(), -2.1 - 3.6 * c + 0.4 * (t * 0.17 + d).cos());
+                    let k = ((t * (0.5 + 0.3 * a) + d).sin() * 1.6 - 0.35 + 0.1 * (i % 3) as f32).clamp(0.0, 1.0);
+                    if k > 0.0 { spot(p, 0.030, [0.75 * k, 0.95 * k, 0.28 * k]); spot(p, 0.13, [0.10 * k, 0.14 * k, 0.03 * k]); }
                 }
             }
-        }
-        if !self.night && self.good {
-            let d = -room::SUN.normalize();
-            for i in 1..5 {
-                let z = 1.65 - 2.1 * i as f32;
-                for s in 0..5 {
-                    let o = (s as f32 / 4.0 - 0.5) * 0.8;
-                    let top = vec3(-room::HALF + 0.05, 1.88, z + o);
-                    let c = [0.050, 0.044, 0.032, 0.0].map(|v: f32| (v * 255.0) as u8);
-                    for (h, l) in [(-0.85, 0.0), (0.85, 0.0), (0.85, 4.6), (-0.85, 4.6)] {
-                        q.push(GlowVertex { p: (top + Vec3::Y * h + d * l).to_array(), u: [h / 0.85, 2.0 + l / 4.6 * 2.0], c });
+            (Place::Meadow, false) => {
+                // The low sun behind the trees, and seeds which float in its light.
+                spot(vec3(-6.4, 4.6, -7.0), 7.5, [0.17 * dim, 0.125 * dim, 0.06 * dim]);
+                let mut r = Rng::new(9);
+                for i in 0..if self.good { 34 } else { 14 } {
+                    let (a, b, c) = (r.unit(), r.unit(), r.unit());
+                    let p = vec3(-2.6 + 5.4 * (a + t * 0.012 * (0.5 + b)).fract(), 0.7 + 1.7 * (b + 0.10 * (t * 0.21 + i as f32).sin()), -0.9 - 3.4 * c);
+                    let k = 0.14 + 0.30 * (t * 0.7 + i as f32 * 2.0).sin().max(0.0);
+                    spot(p, 0.014, [k, k * 0.95, k * 0.72]);
+                }
+            }
+            (Place::Workshop, false) => {
+                spot(vec3(-1.0, 1.75, room::BACK), 1.3, [0.12, 0.11, 0.08]);
+                // Dust, and steam over the cup on the bench.
+                let mut r = Rng::new(9);
+                for i in 0..if self.good { 34 } else { 12 } {
+                    let (a, b, c) = (r.unit(), r.unit(), r.unit());
+                    let p = vec3(-2.2 + 4.0 * (a + t * 0.02 * (0.3 + b)).fract(), 0.7 + 1.8 * (b + (t * 0.05 + i as f32).sin() * 0.05), -2.8 + 3.9 * c);
+                    let k = 0.10 + 0.22 * (t * 0.6 + i as f32 * 2.0).sin().max(0.0);
+                    spot(p, 0.011, [k, k * 0.95, k * 0.8]);
+                }
+                for i in 0..7 {
+                    let k = (t * 0.17 + i as f32 / 7.0).fract();
+                    let a = 0.055 * (k * PI).sin();
+                    spot(vec3(0.46 + 0.03 * (t * 0.8 + k * 6.0).sin() * k, 1.05 + 0.34 * k, room::BACK + 0.26), 0.035 + 0.07 * k, [a, a, a]);
+                }
+                if self.good {
+                    // Clouds pass before the sun now and then.
+                    let sun = 0.75 + 0.25 * (t * 0.11).sin();
+                    let d = -room::SUN.normalize();
+                    let [mid, half, tall] = room::WINDOW;
+                    for z in room::WINDOWS {
+                        for s in 0..5 {
+                            let o = (s as f32 / 4.0 - 0.5) * half * 1.6;
+                            let top = vec3(-room::HALF + 0.05, mid, z + o);
+                            let c = [0.050, 0.044, 0.032, 0.0].map(|v: f32| (v * sun * 255.0) as u8);
+                            for (h, l) in [(-1.0, 0.0), (1.0, 0.0), (1.0, 4.6), (-1.0, 4.6)] {
+                                q.push(GlowVertex { p: (top + Vec3::Y * h * tall * 0.9 + d * l).to_array(), u: [h, 2.0 + l / 4.6 * 2.0], c });
+                            }
+                        }
                     }
                 }
             }
@@ -614,7 +960,8 @@ impl Scene {
     pub fn vase(&mut self, gl: &Gl, view: &View, m: &mut Model, v: &Vase, look: &Look, at: Mat4, squash: [f32; 2], ghost: f32) {
         self.prepare(gl, self.night);
         m.upload(gl);
-        let t = self.times[usize::from(self.night)].as_ref().unwrap();
+        let t = self.times[self.place as usize][usize::from(self.night)].as_ref().unwrap();
+        let (dir, sun) = self.sun();
         let p = &self.vase;
         p.bind(gl);
         for (i, n) in ["uPaint", "uRough"].into_iter().enumerate() { p.i(gl, n, i as i32); }
@@ -622,17 +969,20 @@ impl Scene {
         p.i(gl, "uEnv", 3);
         bind(gl, 0, Some(m.paint));
         bind(gl, 1, Some(self.rough));
+        p.i(gl, "uCut", 4);
+        bind(gl, 4, m.cut);
         bind_cube(gl, 2, Some(t.soft));
         bind_cube(gl, 3, Some(t.vase));
+        p.f(gl, "uCarve", 1.0);
         p.m(gl, "uVP", &view.matrix());
         p.m(gl, "uM", &at);
         p.v4(gl, "uSquash", [squash[0], squash[1], 0.0, 0.0]);
-        p.f(gl, "uExp", self.exposure() * if self.night { 1.15 } else { 1.0 });
+        p.v3(gl, "uExp", self.exposure() * if self.night { 1.15 } else { 1.0 });
         p.v3(gl, "uEye", view.eye);
         p.v3(gl, "uClay", look.clay());
-        p.v3(gl, "uSunDir", if self.night { vec3(0.75, 0.55, -0.6).normalize() } else { room::SUN.normalize() });
-        p.v3(gl, "uSun", if self.night { vec3(0.55, 0.32, 0.14) } else { room::SUN_COLOR * 0.5 } * (1.0 - look.kiln));
-        p.v3(gl, "uFill", if self.night { vec3(0.85, 0.62, 0.42) } else { vec3(0.95, 0.90, 0.80) });
+        p.v3(gl, "uSunDir", dir);
+        p.v3(gl, "uSun", sun * (1.0 - look.kiln));
+        p.v3(gl, "uFill", match (self.place, self.night) { (_, true) => vec3(0.85, 0.62, 0.42), (Place::Meadow, _) => vec3(0.50, 0.49, 0.46), _ => vec3(0.95, 0.90, 0.80) });
         // gloss, metal, crackle, speckle, pearl
         let f = [[0.12, 0.0, 0.0, 0.0, 0.0], [0.5, 0.0, 0.0, 0.0, 0.0], [0.97, 0.0, 0.0, 0.0, 0.0], [0.9, 0.0, 1.0, 0.0, 0.0], [0.6, 0.0, 0.0, 1.0, 0.0], [0.85, 0.0, 0.0, 0.0, 1.0], [0.82, 1.0, 0.0, 0.0, 0.0]][v.coat.finish as usize % 7];
         p.v4(gl, "uFinish", [f[0], f[1], f[2], f[3]]);
@@ -657,6 +1007,7 @@ impl Scene {
         m.buffer.bind(gl, &LAYOUT_VASE);
         p.v4(gl, "uFlat", [0.0; 4]);
         m.buffer.draw(gl, 0, m.parts);
+        p.f(gl, "uCarve", 0.0);
         let a = v.coat.accent.or(v.coat.base).map(|h| h.rgb());
         if let Some(a) = a { p.v4(gl, "uFlat", [a[0], a[1], a[2], 1.0]); } else { p.v2(gl, "uGrain", [0.5, 0.5]); }
         m.buffer.draw(gl, m.parts, m.buffer.count - m.parts);
@@ -689,4 +1040,4 @@ pub fn touch(v: &Vase, o: Vec3, d: Vec3, at: Vec3, turned: f32) -> Option<(f32, 
 }
 
 /// Tells the compiler about the layout used above.
-const _: () = assert!(std::mem::size_of::<Vertex>() == 24 && std::mem::size_of::<HallVertex>() == 32 && std::mem::size_of::<GlowVertex>() == 24);
+const _: () = assert!(std::mem::size_of::<Vertex>() == 24 && std::mem::size_of::<RoomVertex>() == 32 && std::mem::size_of::<GlowVertex>() == 24 && std::mem::size_of::<LifeVertex>() == 20);

@@ -1,87 +1,117 @@
-//! The hall around the potter's wheel, built from patches. The same patches
+//! The two places to work at, a glade among spruces and the workshop, built from patches. The same patches
 //! are drawn by the game and lit ahead of time by `tools/bake`.
 
 use glam::{vec2, vec3, Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Mat { Tile, Floor, Trim, Pool, Plaster, Kiln, Soot, Metal, Wood, Pot(u8), Window, Sky, Lamp, PoolLamp, Fire, End }
+pub enum Mat { Tile, Plank, Trim, Plaster, Wall, Paint, Kiln, Soot, Metal, Wood, Pot(u8), Leaf(u8), Head, Window, Lamp, Fire, Ground, Bark, Rings, Moss }
+
+/// Which picture gives a surface its relief.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Skin { Tile, Plaster, Wood, Wall, Ground, Bark }
 
 /// Which sources shine.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Light { Day, Night, Fire }
+pub enum Light { Day, Night }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place { Meadow, Workshop }
 
 impl Mat {
     pub fn albedo(self) -> Vec3 {
         match self {
-            Mat::Tile => vec3(0.79, 0.77, 0.67),
-            Mat::Floor => vec3(0.70, 0.69, 0.60),
+            Mat::Tile => vec3(0.76, 0.70, 0.58),
+            Mat::Plank => vec3(0.58, 0.42, 0.28),
             Mat::Trim => vec3(0.06, 0.21, 0.19),
-            Mat::Pool => vec3(0.36, 0.60, 0.54),
-            Mat::Plaster => vec3(0.80, 0.78, 0.70),
-            Mat::Kiln => vec3(0.66, 0.47, 0.35),
+            Mat::Plaster => vec3(0.86, 0.81, 0.73),
+            Mat::Wall => vec3(0.88, 0.85, 0.80),
+            Mat::Paint => vec3(0.74, 0.70, 0.62),
+            Mat::Kiln => vec3(0.62, 0.36, 0.25),
             Mat::Soot => vec3(0.24, 0.15, 0.11),
-            Mat::Metal => vec3(0.30, 0.31, 0.29),
-            Mat::Wood => vec3(0.42, 0.25, 0.13),
-            Mat::Pot(k) => [vec3(0.62, 0.32, 0.20), vec3(0.10, 0.27, 0.25), vec3(0.80, 0.74, 0.62), vec3(0.70, 0.45, 0.16)][k as usize % 4],
-            Mat::Window | Mat::Sky | Mat::Lamp | Mat::PoolLamp | Mat::Fire | Mat::End => vec3(0.8, 0.8, 0.78),
+            Mat::Metal => vec3(0.20, 0.20, 0.19),
+            Mat::Wood => vec3(0.52, 0.36, 0.23),
+            Mat::Pot(k) => POTS[k as usize % POTS.len()],
+            Mat::Leaf(k) => [vec3(0.12, 0.24, 0.07), vec3(0.17, 0.30, 0.09), vec3(0.09, 0.19, 0.08), vec3(0.72, 0.16, 0.12), vec3(0.85, 0.80, 0.74)][k as usize % 5],
+            Mat::Head => vec3(0.45, 0.33, 0.24),
+            Mat::Ground => vec3(0.085, 0.080, 0.032),
+            Mat::Bark => vec3(0.36, 0.26, 0.19),
+            Mat::Rings => vec3(0.66, 0.50, 0.33),
+            Mat::Moss => vec3(0.155, 0.215, 0.050),
+            Mat::Window | Mat::Lamp | Mat::Fire => vec3(0.8, 0.8, 0.78),
         }
     }
     pub fn gloss(self) -> f32 {
         match self {
-            Mat::Tile => 0.55, Mat::Floor => 0.85, Mat::Trim => 0.95, Mat::Pool => 0.3, Mat::Metal => 0.8, Mat::Pot(1) => 0.9, Mat::Pot(_) => 0.35, Mat::Wood => 0.25,
+            Mat::Tile => 0.55, Mat::Plank => 0.5, Mat::Trim => 0.95, Mat::Metal => 0.7, Mat::Pot(1 | 5 | 6) => 0.9, Mat::Pot(3) => 0.7, Mat::Pot(_) => 0.35, Mat::Leaf(_) => 0.25, Mat::Wood => 0.25,
             _ => 0.0,
         }
     }
-    /// Metres per repetition of the relief, 8 tiles each.
+    /// Metres per repetition of the relief: 8 tiles or 4 planks.
     pub fn repeat(self) -> f32 {
         match self {
-            Mat::Tile => 1.2, Mat::Floor => 1.2, Mat::Trim => 0.6, Mat::Pool => 1.0, _ => 1.0,
+            Mat::Tile => 1.2, Mat::Trim => 0.6, Mat::Plank => 0.64, _ => 1.0,
         }
     }
-    /// Tiles have joints, the rest is only a little uneven.
-    pub fn tiled(self) -> bool {
-        matches!(self, Mat::Tile | Mat::Floor | Mat::Trim | Mat::Pool | Mat::Kiln)
+    pub fn skin(self) -> Skin {
+        match self {
+            Mat::Tile | Mat::Trim | Mat::Kiln => Skin::Tile,
+            Mat::Plank | Mat::Wood | Mat::Rings => Skin::Wood,
+            Mat::Ground => Skin::Ground,
+            Mat::Bark => Skin::Bark,
+            Mat::Wall => Skin::Wall,
+            _ => Skin::Plaster,
+        }
     }
     pub fn emission(self, l: Light) -> Vec3 {
         match (l, self) {
-            (Light::Day, Mat::Window) => vec3(2.3, 2.55, 2.6),
-            (Light::Day, Mat::Sky) => vec3(3.4, 3.4, 3.1),
-            (Light::Day, Mat::End) => vec3(3.6, 3.5, 2.9),
+            (Light::Day, Mat::Window) => vec3(9.5, 9.6, 9.0),
             (Light::Night, Mat::Window) => vec3(0.10, 0.17, 0.30),
-            (Light::Night, Mat::Sky) => vec3(0.05, 0.08, 0.15),
-            (Light::Night, Mat::Lamp) => vec3(19.0, 11.0, 4.6),
-            (Light::Night, Mat::PoolLamp) => vec3(2.0, 11.0, 9.5),
-            (Light::Night, Mat::End) => vec3(1.9, 1.05, 0.42),
-            (Light::Fire, Mat::Fire) => vec3(9.0, 9.0, 9.0),
+            (Light::Night, Mat::Lamp) => vec3(75.0, 44.0, 20.0),
             _ => Vec3::ZERO,
         }
     }
     /// Small sources which rays would hardly ever find by accident.
     pub fn aimed(self) -> bool {
-        matches!(self, Mat::Lamp | Mat::PoolLamp | Mat::Fire)
+        matches!(self, Mat::Lamp)
     }
 }
 
 /// Towards the morning sun, and its strength.
 pub const SUN: Vec3 = Vec3::new(-1.0, 0.44, -0.27);
-pub const SUN_COLOR: Vec3 = Vec3::new(7.4, 5.6, 3.6);
+pub const SUN_COLOR: Vec3 = Vec3::new(9.5, 7.4, 5.0);
 /// Largest brightness a texel can hold; stored as the square root.
 pub const RANGE: f32 = 4.0;
 pub const LIGHTMAP: usize = 1024;
 
+/// Glazes and clays of the pots which stand around.
+pub const POTS: [Vec3; 9] = [
+    Vec3::new(0.62, 0.32, 0.20), Vec3::new(0.10, 0.27, 0.25), Vec3::new(0.80, 0.74, 0.62), Vec3::new(0.70, 0.45, 0.16),
+    Vec3::new(0.30, 0.17, 0.12), Vec3::new(0.12, 0.20, 0.34), Vec3::new(0.36, 0.50, 0.44), Vec3::new(0.72, 0.52, 0.38), Vec3::new(0.10, 0.09, 0.085),
+];
+
 pub const HALF: f32 = 3.4;
 pub const FRONT: f32 = 3.6;
-pub const BACK: f32 = -10.0;
-pub const TOP: f32 = 4.65;
-pub const WATER: f32 = -0.13;
-pub const POOL: [f32; 4] = [-1.7, 1.7, -8.2, -1.25];
+pub const BACK: f32 = -3.4;
+pub const TOP: f32 = 3.1;
+/// Middle of the windows in the left wall, along z; their middle height and half of their size.
+pub const WINDOWS: [f32; 2] = [-0.92, 1.64];
+pub const WINDOW: [f32; 3] = [1.85, 0.62, 0.95];
+pub const LAMPS: [Vec3; 3] = [Vec3::new(-1.0, 2.2, -1.75), Vec3::new(1.15, 2.2, -1.75), Vec3::new(0.35, 2.35, 1.9)];
 /// Where the vase stands.
 pub const TABLE: f32 = 0.84;
+/// Top of the turning head.
+pub const HEAD: f32 = TABLE;
 pub const KILN: Vec3 = Vec3::new(2.62, 0.86, 1.05);
+/// The fallen tree a cat can walk on: height of its back, and depth.
+pub const LOG: [f32; 2] = [0.50, -1.72];
+/// Bulbs on a string between the trees.
+pub fn bulbs() -> impl Iterator<Item = Vec3> {
+    (0..13).map(|i| { let t = (i as f32 + 0.5) / 13.0 * 2.0 - 1.0; vec3(t * 2.6, 2.06 + 0.38 * t * t, -1.57) })
+}
 /// Centres of the baked reflections.
 pub const VIEW_VASE: Vec3 = Vec3::new(0.0, 1.2, 0.0);
-pub const VIEW_WATER: Vec3 = Vec3::new(0.0, 0.5, -4.4);
+pub const VIEW_ROOM: Vec3 = Vec3::new(0.0, 1.4, -1.2);
 
 pub struct Patch {
     pub mat: Mat,
@@ -91,6 +121,8 @@ pub struct Patch {
     pub n: Vec<Vec3>,
     /// Position on the surface in metres, for the tiles.
     pub t: Vec<Vec2>,
+    /// Stands in front, where the picture is sharp.
+    pub near: bool,
     /// Place in the light map: x, y, width, height.
     pub map: [usize; 4],
 }
@@ -112,6 +144,12 @@ impl Patch {
         (r.0, r.1.normalize_or(Vec3::Y), r.2)
     }
 }
+
+const JUG: &[(f32, f32)] = &[(0.13, 0.0), (0.24, 0.12), (0.30, 0.32), (0.27, 0.52), (0.15, 0.68), (0.10, 0.76), (0.11, 0.84), (0.15, 0.88), (0.13, 0.88), (0.08, 0.76), (0.0, 0.7)];
+const BOWL: &[(f32, f32)] = &[(0.16, 0.0), (0.30, 0.10), (0.36, 0.26), (0.30, 0.42), (0.20, 0.50), (0.22, 0.55), (0.19, 0.55), (0.17, 0.5), (0.0, 0.45)];
+const TALL: &[(f32, f32)] = &[(0.12, 0.0), (0.16, 0.2), (0.24, 0.5), (0.26, 0.72), (0.18, 0.88), (0.09, 0.96), (0.09, 1.05), (0.13, 1.1), (0.11, 1.1), (0.07, 1.0), (0.0, 0.95)];
+const CUP: &[(f32, f32)] = &[(0.18, 0.0), (0.24, 0.05), (0.27, 0.28), (0.28, 0.55), (0.25, 0.55), (0.23, 0.3), (0.18, 0.1), (0.0, 0.08)];
+const URN: &[(f32, f32)] = &[(0.16, 0.0), (0.30, 0.2), (0.33, 0.45), (0.2, 0.75), (0.13, 0.9), (0.18, 1.0), (0.15, 1.0), (0.0, 0.85)];
 
 pub struct Room {
     pub patches: Vec<Patch>,
@@ -163,7 +201,17 @@ impl Room {
         let lu = side(&|j| (0..nu).map(|i| p[j * w + i].distance(p[j * w + i + 1])).sum(), nv + 1);
         let lv = side(&|i| (0..nv).map(|j| p[j * w + i].distance(p[(j + 1) * w + i])).sum(), nu + 1);
         let size = |l: f32| ((l * density).ceil() as usize).clamp(4, 500);
-        self.patches.push(Patch { mat, nu, nv, p, n, t, map: [0, 0, size(lu), size(lv)] });
+        if mat == Mat::Wood {
+            // Each piece is cut from one plank, with the grain along it.
+            let plank = (self.patches.len() % 4) as f32 * 0.25;
+            let long = lu > lv;
+            for (k, t) in t.iter_mut().enumerate() {
+                let (a, b) = ((k % w) as f32 / nu as f32, (k / w) as f32 / nv as f32);
+                let (a, b, wide, len) = if long { (b, a, lv, lu) } else { (a, b, lu, lv) };
+                *t = vec2(plank + 0.02 + a * 0.21 * (wide / 0.16).min(1.0), plank * 1.7 + 0.03 + b * len * 0.4);
+            }
+        }
+        self.patches.push(Patch { mat, nu, nv, p, n, t, near: false, map: [0, 0, size(lu), size(lv)] });
     }
 
     /// Flat rectangle, seen from the side of a x b.
@@ -196,13 +244,18 @@ impl Room {
             way.push(way[way.len() - 1] + vec2(w[1].0 - w[0].0, w[1].1 - w[0].1).length());
         }
         let r = rings.iter().map(|r| r.0).fold(0.0, f32::max);
-        // A whole number of tiles around.
-        let unit = mat.repeat() / 8.0;
+        let disc = mat == Mat::Wood;
+        let mat = if disc { Mat::Plank } else { mat };
+        // A whole number of tiles or planks around.
+        let unit = mat.repeat() / if mat == Mat::Plank { 4.0 } else { 8.0 };
         let around = ((TAU * r / unit).round().max(1.0)) * unit;
         self.grid(mat, n, rings.len() - 1, density, |i, j| {
-            let a = TAU * i as f32 / n as f32;
+            // The seam looks at the wall.
+            let a = TAU * i as f32 / n as f32 + PI;
             let (r, y) = rings[j];
-            (c + vec3(r * a.sin(), y, r * a.cos()), vec2(around * i as f32 / n as f32, way[j]))
+            let p = vec3(r * a.sin(), y, r * a.cos());
+            // Round boards are cut from planks glued side by side.
+            (c + p, if disc { vec2(p.x + 0.08, p.z + p.y) } else { vec2(around * i as f32 / n as f32, way[j]) })
         });
     }
 
@@ -247,147 +300,303 @@ impl Room {
                 let q = if j == 0 { q } else { vec2(0.0, q.y.min(spring)) };
                 (deep + right * q.x + up * q.y, q)
             });
-            // The fan above faces the hall like the wall does.
+            // The fan above faces the room like the wall does.
             let p = self.patches.last_mut().unwrap();
             p.n.iter_mut().for_each(|n| *n = out);
         }
     }
 
-    pub fn new() -> Room {
-        let mut r = Room { patches: Vec::new() };
-        let [x0, x1, z0, z1] = POOL;
-        let (hi, lo) = (46.0, 26.0);
-        let up = Vec3::Y;
-        // Floor around the pool with a dark edge.
-        let e = 0.15;
-        let flat = |r: &mut Room, m: Mat, a: f32, b: f32, c: f32, d: f32, y: f32, k: f32| r.quad(m, vec3(a, y, d), Vec3::X * (b - a), Vec3::Z * (c - d), k);
-        flat(&mut r, Mat::Floor, -HALF, HALF, z1 + e, FRONT, 0.0, 52.0);
-        flat(&mut r, Mat::Floor, -HALF, HALF, BACK, z0 - e, 0.0, lo);
-        flat(&mut r, Mat::Floor, -HALF, x0 - e, z0 - e, z1 + e, 0.0, hi);
-        flat(&mut r, Mat::Floor, x1 + e, HALF, z0 - e, z1 + e, 0.0, hi);
-        flat(&mut r, Mat::Trim, x0 - e, x1 + e, z1, z1 + e, 0.0, hi);
-        flat(&mut r, Mat::Trim, x0 - e, x1 + e, z0 - e, z0, 0.0, lo);
-        flat(&mut r, Mat::Trim, x0 - e, x0, z0, z1, 0.0, hi);
-        flat(&mut r, Mat::Trim, x1, x1 + e, z0, z1, 0.0, hi);
-        // The pool, with steps at the far end.
-        let d = 1.35;
-        let (w, l) = (x1 - x0, z1 - z0);
-        flat(&mut r, Mat::Pool, x0, x1, z0 + 1.2, z1, -d, lo);
-        r.quad(Mat::Pool, vec3(x0, -d, z1), Vec3::Z * -l, up * d, lo);
-        r.quad(Mat::Pool, vec3(x1, -d, z0), Vec3::Z * l, up * d, lo);
-        r.quad(Mat::Pool, vec3(x1, -d, z1), Vec3::X * -w, up * d, lo);
-        r.quad(Mat::Pool, vec3(x0, -d, z0), Vec3::X * w, up * d, lo);
-        for i in 0..4 {
-            let (y, z) = (-0.27 * (i + 1) as f32, z0 + 0.3 * i as f32);
-            r.quad(Mat::Pool, vec3(x0, y, z + 0.3), Vec3::X * w, Vec3::Z * -0.3, lo);
-            r.quad(Mat::Pool, vec3(x0, y - 0.27, z + 0.3), Vec3::X * w, up * 0.27, lo);
-        }
-        for z in [-2.6, -4.7, -6.6] {
-            for s in [-1.0f32, 1.0] {
-                r.grid(Mat::PoolLamp, 12, 1, 24.0, |i, j| {
-                    let a = TAU * i as f32 / 12.0 * -s;
-                    (vec3(s * 1.69, -0.62 + a.sin() * 0.1 * j as f32, z + a.cos() * 0.1 * j as f32), Vec2::ZERO)
-                });
-                let p = r.patches.last_mut().unwrap();
-                p.n.iter_mut().for_each(|n| *n = vec3(-s, 0.0, 0.0));
+    /// A pot turned from a few rings, rounded between them. `bands` are glazes, each up to a part of the height.
+    fn pot(&mut self, at: Vec3, k: f32, rings: &[(f32, f32)], bands: &[(f32, u8)], handles: u8, n: usize, density: f32) {
+        let mut fine: Vec<(f32, f32)> = Vec::new();
+        for i in 0..rings.len() - 1 {
+            let g = |j: isize| { let q = rings[(i as isize + j).clamp(0, rings.len() as isize - 1) as usize]; vec2(q.0, q.1) };
+            let (a, b, c, d) = (g(-1), g(0), g(1), g(2));
+            for s in 0..5 {
+                let t = s as f32 / 5.0;
+                let q = 0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t + (3.0 * b - a - 3.0 * c + d) * t * t * t);
+                fine.push((q.x.max(0.0) * k, q.y * k));
             }
         }
-        // Side walls with windows, in bays as wide as the columns are apart.
-        let step = 2.1;
-        for i in 0..6 {
-            let z = 1.65 - step * i as f32;
-            for s in [-1.0f32, 1.0] {
-                if s > 0.0 && i == 0 {
-                    // Behind the kiln.
-                    r.quad(Mat::Tile, vec3(HALF, 0.0, z - step * 0.5), Vec3::Z * (FRONT - z + step * 0.5), up * 3.1, 30.0);
-                    continue;
-                }
-                r.bay(Mat::Tile, Mat::Tile, Some(Mat::Window), vec3(s * HALF, 0.0, z), Vec3::Z * s, step, 3.1, (1.0, 1.85), 0.95, 0.28, if s > 0.0 { hi } else { 34.0 });
+        fine.push((rings[rings.len() - 1].0 * k, rings[rings.len() - 1].1 * k));
+        // Outside up to the rim in bands, the inside in the colour of the last one.
+        let top = (0..fine.len()).max_by(|a, b| fine[*a].1.total_cmp(&fine[*b].1)).unwrap();
+        let high = fine[top].1;
+        let mut from = 0;
+        for (i, (to, kind)) in bands.iter().enumerate() {
+            let last = i + 1 == bands.len();
+            let mut part = fine[from..=if last { fine.len() - 1 } else { (from..=top).find(|&j| fine[j].1 >= to * high).unwrap_or(top) }].to_vec();
+            if !last {
+                // Cuts the wall exactly where the glaze ends.
+                let j = from + part.len() - 1;
+                let (a, b) = (fine[j - 1], fine[j]);
+                let t = ((to * high - a.1) / (b.1 - a.1)).clamp(0.05, 1.0);
+                let cut = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                *part.last_mut().unwrap() = cut;
+                fine[j - 1] = cut;
+                from = j - 1;
             }
+            self.turned(Mat::Pot(*kind), at, &part, n, density);
         }
-        r.quad(Mat::Tile, vec3(-HALF, 0.0, FRONT), Vec3::Z * -(FRONT - 1.65 - step * 0.5), up * 3.1, lo);
-        // Far wall with a bright passage, near wall behind the camera.
-        r.bay(Mat::Tile, Mat::Tile, Some(Mat::End), vec3(0.0, 0.0, BACK), Vec3::X, 2.0 * HALF, TOP + 0.1, (1.9, 3.1), 0.0, 0.7, hi);
-        r.quad(Mat::Tile, vec3(HALF, 0.0, FRONT), Vec3::X * -2.0 * HALF, up * (TOP + 0.1), 14.0);
-        // Aisles, beams and the vault.
-        let (c, cr) = (2.5, 0.17);
-        let long = FRONT - BACK;
-        for s in [-1.0f32, 1.0] {
-            let (a, b) = if s < 0.0 { (-HALF, -c - cr) } else { (c + cr, HALF) };
-            r.quad(Mat::Plaster, vec3(a, 3.1, BACK), Vec3::X * (b - a), Vec3::Z * long, 20.0);
-            r.quad(Mat::Plaster, vec3(s * c - cr, 2.95, BACK), Vec3::X * 2.0 * cr, Vec3::Z * long, 24.0);
-            r.quad(Mat::Plaster, vec3(s * (c - cr), 2.95, if s < 0.0 { FRONT } else { BACK }), Vec3::Z * long * s, up * 0.3, 24.0);
-            r.quad(Mat::Plaster, vec3(s * (c + cr), 2.95, if s < 0.0 { BACK } else { FRONT }), Vec3::Z * long * -s, up * 0.15, 20.0);
+        // Handles from the shoulder to the neck.
+        let wall = |v: f32| { let y = v * high; fine[..=top].windows(2).find(|w| w[1].1 >= y).map_or(fine[top].0, |w| w[0].0 + (w[1].0 - w[0].0) * ((y - w[0].1) / (w[1].1 - w[0].1).max(1e-5)).clamp(0.0, 1.0)) };
+        for h in 0..handles {
+            let a = 0.35 + PI * h as f32;
+            let d = vec3(a.cos(), 0.0, a.sin());
+            let (lo, hi) = (0.58, 0.90);
+            let way: Vec<Vec3> = (0..=10).map(|i| {
+                let t = i as f32 / 10.0;
+                let r = wall(lo) + (wall(hi) - wall(lo)) * t + 0.30 * k * (t * PI).sin().powf(0.7) * 0.55;
+                at + d * (r - 0.004) + Vec3::Y * high * (lo + (hi - lo) * t)
+            }).collect();
+            self.pipe(Mat::Pot(bands[bands.len() - 1].1), &way, 0.030 * k, 7, density);
         }
-        let vr = c - cr;
-        r.grid(Mat::Plaster, 28, 8, 26.0, |i, j| {
-            let a = PI * i as f32 / 28.0;
-            (vec3(-vr * a.cos(), 3.25 + (TOP - 3.25) * a.sin(), BACK + long * j as f32 / 8.0), vec2(i as f32 * 0.2, long * j as f32 / 8.0))
+    }
+
+    /// Round bar along a line.
+    fn pipe(&mut self, mat: Mat, way: &[Vec3], r: f32, n: usize, density: f32) {
+        self.grid(mat, n, way.len() - 1, density, |i, j| {
+            let t = (way[(j + 1).min(way.len() - 1)] - way[j.saturating_sub(1)]).normalize();
+            let s = if t.y.abs() > 0.95 { Vec3::X } else { t.cross(Vec3::Y).normalize() };
+            let o = s.cross(t);
+            let a = -TAU * (i % n) as f32 / n as f32;
+            (way[j] + (s * a.cos() + o * a.sin()) * r, vec2(i as f32 * 0.01, j as f32 * 0.03))
         });
-        // Panels of light at the crown.
-        for i in 0..6 {
-            let z = 1.4 - step * i as f32;
-            r.quad(Mat::Sky, vec3(-0.45, TOP - 0.06, z - 0.55), Vec3::X * 0.9, Vec3::Z * 1.1, 12.0);
-            for (o, a) in [(vec3(-0.45, TOP - 0.06, z - 0.55), Vec3::Z * 1.1), (vec3(0.45, TOP - 0.06, z + 0.55), Vec3::Z * -1.1), (vec3(-0.45, TOP - 0.06, z + 0.55), Vec3::X * 0.9), (vec3(0.45, TOP - 0.06, z - 0.55), Vec3::X * -0.9)] {
-                r.quad(Mat::Metal, o, a, up * 0.12, 14.0);
+    }
+
+    /// Leaves which grow out of a pot and bow to all sides.
+    fn plant(&mut self, at: Vec3, size: f32, leaves: usize, bloom: Option<u8>, seed: u64) {
+        let mut r = crate::rng::Rng::new(seed);
+        for i in 0..leaves {
+            let a = i as f32 * 2.4 + r.range(-0.3, 0.3);
+            let up = 1.0 - i as f32 / leaves as f32;
+            let d = vec3(a.cos(), 0.0, a.sin());
+            let side = vec3(-a.sin(), 0.0, a.cos());
+            let long = size * r.range(0.7, 1.1);
+            let rise = 0.35 + 1.0 * up;
+            let wide = size * r.range(0.10, 0.16);
+            let droop = r.range(0.5, 1.0) * (1.2 - up * 0.7);
+            let line = |t: f32| at + d * long * t * (1.0 - 0.45 * up) + Vec3::Y * long * (rise * t - droop * t * t);
+            self.grid(Mat::Leaf(r.below(3) as u8), 2, 4, 22.0, |x, y| {
+                let t = y as f32 / 4.0;
+                let w = wide * (t * 0.94 + 0.05).powf(0.6) * (1.0 - t).max(0.0).powf(0.55) * 1.9;
+                let s = x as f32 - 1.0;
+                (line(t) + side * s * w + Vec3::Y * s.abs() * w * 0.35, vec2(x as f32 * 0.1, t))
+            });
+            if let (Some(k), true) = (bloom, i % 3 == 0) {
+                let q = line(0.95) + Vec3::Y * size * 0.16;
+                self.turned(Mat::Leaf(k), q, &[(0.0, 0.0), (size * 0.07, size * 0.02), (size * 0.10, size * 0.08), (size * 0.05, size * 0.10), (0.0, size * 0.07)], 8, 30.0);
             }
         }
-        // Columns with lamps.
-        for i in 0..5 {
-            let z = -1.5 - step * i as f32;
-            for s in [-1.0f32, 1.0] {
-                let q = vec3(s * c, 0.0, z);
-                r.turned(Mat::Trim, q, &[(cr + 0.07, 0.0), (cr + 0.07, 0.16), (cr + 0.01, 0.2)], 24, 36.0);
-                r.turned(Mat::Tile, q, &[(cr, 0.18), (cr, 1.0), (cr, 1.9), (cr, 2.72)], 24, hi);
-                r.turned(Mat::Plaster, q, &[(cr, 2.7), (cr + 0.03, 2.74), (cr + 0.04, 2.8), (cr + 0.1, 2.88), (cr + 0.13, 2.96)], 24, 30.0);
-                let g = vec3(s * (c - cr - 0.17), 2.05, z);
-                r.turned(Mat::Metal, vec3(g.x, 1.86, z), &[(0.0, 0.0), (0.05, 0.02), (0.055, 0.09), (0.02, 0.1)], 12, 20.0);
-                r.quad(Mat::Metal, vec3(g.x.min(s * (c - cr)), 1.89, z + 0.012), Vec3::X * 0.17, up * 0.025, 20.0);
-                let ball: Vec<_> = (0..=8).map(|k| { let a = PI * k as f32 / 8.0; (0.1 * a.sin(), -0.1 * a.cos()) }).collect();
-                r.turned(Mat::Lamp, g, &ball, 16, 24.0);
-            }
+    }
+
+    /// Bars of a window and the board under it.
+    fn frame(&mut self, o: Vec3, right: Vec3, w: f32, sill: f32, h: f32) {
+        let out = right.cross(Vec3::Y);
+        let mut bar = |a: Vec3, b: Vec3, m: Mat| self.solid(m, a.min(b), a.max(b), 40.0);
+        let base = o + Vec3::Y * sill - out * 0.16;
+        let t = 0.022;
+        bar(base - right * t - out * t, base + right * t + out * t + Vec3::Y * h, Mat::Paint);
+        for k in [0.36, 0.7] {
+            let y = Vec3::Y * h * k;
+            bar(base + y - right * w * 0.5 - out * 0.018 - Vec3::Y * t, base + y + right * w * 0.5 + out * 0.018 + Vec3::Y * t, Mat::Paint);
         }
-        // The plinth with the wheel.
+        bar(o + Vec3::Y * (sill - 0.045) - right * (w * 0.5 + 0.08) - out * 0.02, o + Vec3::Y * (sill + 0.004) + right * (w * 0.5 + 0.08) + out * 0.10, Mat::Wood);
+    }
+
+    pub fn new(place: Place) -> Room {
+        let mut r = Room { patches: Vec::new() };
+        match place { Place::Meadow => r.glade(), Place::Workshop => r.workshop() }
+        let from = r.patches.len();
+        r.stand();
+        r.patches[from..].iter_mut().for_each(|p| p.near = true);
+        r.pack();
+        r
+    }
+
+    /// The wheel on its wooden stand. The head turns, so it is only here to throw its shadow.
+    fn stand(&mut self) {
         let o = Vec3::ZERO;
-        r.turned(Mat::Trim, o, &[(0.42, 0.0), (0.42, 0.1), (0.38, 0.12)], 32, 60.0);
-        r.turned(Mat::Tile, o, &[(0.375, 0.11), (0.375, 0.4), (0.375, 0.73)], 32, 80.0);
-        r.turned(Mat::Trim, o, &[(0.39, 0.72), (0.40, 0.73), (0.40, 0.77), (0.39, 0.785), (0.2, 0.785)], 32, 80.0);
-        r.turned(Mat::Metal, o, &[(0.12, 0.78), (0.12, 0.805)], 20, 40.0);
-        r.turned(Mat::Wood, o, &[(0.30, 0.803), (0.325, 0.806), (0.328, 0.822), (0.325, 0.836), (0.315, TABLE), (0.15, TABLE), (0.001, TABLE)], 40, 90.0);
+        self.turned(Mat::Plank, o, &[(0.385, 0.0), (0.375, 0.25), (0.37, 0.5), (0.37, 0.75)], 48, 80.0);
+        for y in [0.10, 0.62] { self.turned(Mat::Metal, o, &[(0.375, y - 0.005), (0.389, y), (0.387, y + 0.045), (0.37, y + 0.05)], 48, 60.0); }
+        // A wooden top with a raised edge which catches the water.
+        self.turned(Mat::Wood, o, &[(0.37, 0.730), (0.425, 0.736), (0.434, 0.760), (0.432, 0.785), (0.420, 0.792), (0.408, 0.785), (0.404, 0.772), (0.2, 0.770)], 56, 80.0);
+        self.turned(Mat::Metal, o, &[(0.10, 0.768), (0.10, HEAD - 0.03)], 20, 40.0);
+        self.turned(Mat::Head, o, &[(0.10, HEAD - 0.034), (0.300, HEAD - 0.034), (0.310, HEAD - 0.02), (0.310, HEAD - 0.006), (0.1, HEAD - 0.004)], 32, 24.0);
+    }
+
+    /// A sawn stump with roots: bark around, rings on top.
+    fn stump(&mut self, at: Vec3, r: f32, h: f32, seed: u64) {
+        let mut g = crate::rng::Rng::new(seed);
+        let w: Vec<(f32, f32)> = (0..4).map(|_| (g.unit() * TAU, g.range(0.5, 1.0))).collect();
+        let round = move |a: f32| 1.0 + 0.035 * w[0].1 * (a * 2.0 + w[0].0).sin() + 0.03 * w[1].1 * (a * 3.0 + w[1].0).sin() + 0.015 * (a * 7.0 + w[2].0).sin();
+        let roots = move |a: f32| 0.55 + 0.45 * (a * 5.0 + seed as f32).sin();
+        let n = 48;
+        self.grid(Mat::Bark, n, 9, 60.0, |i, j| {
+            let a = TAU * (i % n) as f32 / n as f32 + PI;
+            let t = j as f32 / 9.0;
+            let q = r * (round(a) + 0.55 * roots(a) * (-t * h / 0.07).exp());
+            (at + vec3(q * a.sin(), h * t, q * a.cos()), vec2(i as f32 / n as f32 * (TAU * r / 0.5).round().max(1.0) * 0.5, h * t))
+        });
+        self.grid(Mat::Rings, n, 4, 80.0, |i, j| {
+            let a = TAU * (i % n) as f32 / n as f32 + PI;
+            let t = 1.0 - j as f32 / 4.0;
+            let q = r * round(a) * t;
+            // Around the middle the grain of a plank becomes rings.
+            (at + vec3(q * a.sin(), h + 0.002 * (1.0 - t), q * a.cos()), vec2(0.03 + 0.19 * t, 0.10 + 0.05 * (a * 2.0).sin()))
+        });
+    }
+
+    /// A cushion of moss over a round stem along x.
+    fn moss(&mut self, x: [f32; 2], m: Vec2, r: f32, turn: f32, wide: f32, seed: u64) {
+        let mut g = crate::rng::Rng::new(seed);
+        let w: Vec<f32> = (0..6).map(|_| g.unit() * TAU).collect();
+        self.grid(Mat::Moss, 34, 10, 40.0, |i, j| {
+            let (u, v) = (i as f32 / 34.0, j as f32 / 10.0 * 2.0 - 1.0);
+            let end = (4.0 * u * (1.0 - u)).max(0.0).powf(0.35);
+            let edge = wide * end * (0.75 + 0.18 * (u * 11.0 + w[0]).sin() + 0.12 * (u * 27.0 + w[1]).sin());
+            let a = turn + v * edge;
+            let lift = 0.014 * (1.0 - v * v * v * v) * end - 0.004 + 0.004 * (u * 60.0 + w[2]).sin() * (v * 9.0 + w[3]).cos() * (1.0 - v * v);
+            let q = r + lift;
+            (vec3(x[0] + (x[1] - x[0]) * u, m.x + q * a.cos(), m.y - q * a.sin()), vec2(u * (x[1] - x[0]) * 2.5, v * edge * r * 2.5))
+        });
+    }
+
+    fn mushroom(&mut self, at: Vec3, k: f32) {
+        self.turned(Mat::Leaf(4), at, &[(0.20 * k, 0.0), (0.15 * k, 0.4 * k), (0.14 * k, 0.9 * k)], 10, 40.0);
+        self.turned(Mat::Kiln, at + Vec3::Y * 0.85 * k, &[(0.10 * k, 0.02 * k), (0.50 * k, -0.04 * k), (0.52 * k, 0.03 * k), (0.42 * k, 0.24 * k), (0.22 * k, 0.36 * k), (0.0, 0.40 * k)], 14, 40.0);
+    }
+
+    /// In the middle of the forest: moss, a fallen tree, stumps which serve as tables.
+    fn glade(&mut self) {
+        let r = self;
+        // The game shows the painted ground on it.
+        r.grid(Mat::Ground, 24, 18, 44.0, |i, j| (vec3(-3.9 + 7.8 * i as f32 / 24.0, 0.0, 1.0 - 4.0 * j as f32 / 18.0), vec2(i as f32, j as f32)));
+        let [ly, lz] = LOG;
+        let thick = 0.25;
+        let m = vec2(ly - thick, lz);
+        let n = 30;
+        r.grid(Mat::Bark, n, 60, 46.0, |i, j| {
+            let a = -TAU * (i % n) as f32 / n as f32 + PI;
+            let x = -4.6 + 9.2 * j as f32 / 60.0;
+            let q = thick * (1.0 + 0.02 * (a * 3.0 + x * 1.3).sin() * (1.0 - a.cos()) + 0.012 * (x * 5.0 + a * 2.0).sin() * (1.0 - a.cos()));
+            (vec3(x, m.x + q * a.cos(), m.y - q * a.sin()), vec2(i as f32 / n as f32 * 1.5, x))
+        });
+        for (a, b, turn, wide, s) in [(-3.9, -1.5, -0.25, 1.15, 1), (-1.35, -0.1, -0.7, 0.75, 2), (0.35, 1.9, -0.35, 0.95, 3), (2.1, 4.2, -0.2, 1.2, 4)] { r.moss([a, b], m, thick, turn, wide, s); }
+        for (x, k) in [(-0.62, 0.060), (-0.52, 0.042), (-0.71, 0.036), (0.22, 0.050), (0.30, 0.034), (2.02, 0.06)] { r.mushroom(vec3(x, m.x + thick * 0.72, m.y + thick * 0.66), k); }
+        // Lights on a string from tree to tree.
+        let line: Vec<Vec3> = (0..=40).map(|i| { let t = (i as f32 / 20.0 - 1.0) * 1.9; vec3(t * 2.6, 2.13 + 0.38 * t * t, -1.57) }).collect();
+        r.pipe(Mat::Metal, &line, 0.004, 5, 14.0);
+        for b in bulbs() {
+            r.turned(Mat::Metal, b, &[(0.014, 0.03), (0.014, 0.07), (0.0, 0.072)], 8, 30.0);
+            let ball: Vec<_> = (0..=6).map(|k| { let a = PI * k as f32 / 6.0; (0.030 * a.sin(), -0.034 * a.cos()) }).collect();
+            r.turned(Mat::Lamp, b, &ball, 10, 30.0);
+        }
+        // Lanterns behind the player light the work.
+        for x in [-0.95, 0.95] {
+            let ball: Vec<_> = (0..=6).map(|k| { let a = PI * k as f32 / 6.0; (0.055 * a.sin(), -0.06 * a.cos()) }).collect();
+            r.turned(Mat::Lamp, vec3(x, 2.35, 1.75), &ball, 10, 30.0);
+        }
+        // Finished work on the stumps.
+        for (x, z, w, h, s) in [(0.88, -1.02, 0.25, 0.62, 1), (1.50, -1.16, 0.29, 0.44, 2), (2.20, -1.00, 0.24, 0.58, 3), (-1.20, -1.10, 0.28, 0.54, 4), (-1.86, -1.02, 0.23, 0.38, 5)] { r.stump(vec3(x, 0.0, z), w, h, s); }
+        r.pot(vec3(0.82, 0.622, -1.04), 0.29, JUG, &[(0.22, 4), (0.27, 2), (0.62, 5), (0.67, 2), (2.0, 5)], 2, 36, 60.0);
+        r.pot(vec3(1.01, 0.622, -0.93), 0.13, BOWL, &[(0.30, 7), (0.36, 0), (0.42, 7), (2.0, 6)], 0, 30, 60.0);
+        r.pot(vec3(1.40, 0.442, -1.18), 0.34, TALL, &[(0.16, 0), (0.50, 2), (0.54, 4), (0.58, 2), (0.62, 4), (2.0, 2)], 0, 34, 56.0);
+        r.pot(vec3(1.64, 0.442, -1.08), 0.23, BOWL, &[(0.30, 7), (0.52, 6), (0.58, 2), (0.64, 6), (2.0, 2)], 0, 34, 56.0);
+        r.pot(vec3(2.20, 0.582, -1.00), 0.32, URN, &[(0.35, 4), (2.0, 3)], 2, 32, 50.0);
+        r.pot(vec3(-1.12, 0.542, -1.12), 0.31, URN, &[(0.18, 0), (0.34, 2), (0.38, 0), (0.42, 2), (0.70, 0), (0.75, 2), (2.0, 0)], 2, 36, 56.0);
+        r.pot(vec3(-1.33, 0.542, -0.98), 0.17, CUP, &[(0.34, 7), (0.40, 5), (0.74, 2), (0.82, 5), (2.0, 2)], 1, 30, 56.0);
+        r.pot(vec3(-1.86, 0.382, -1.02), 0.40, JUG, &[(0.30, 0), (0.34, 7), (0.58, 0), (0.62, 7), (0.66, 0), (0.70, 7), (2.0, 0)], 1, 36, 50.0);
+        // Water for the hands.
+        r.turned(Mat::Metal, vec3(-0.72, 0.0, -0.72), &[(0.105, 0.0), (0.14, 0.24), (0.147, 0.245), (0.135, 0.24), (0.11, 0.17), (0.0, 0.17)], 28, 44.0);
+    }
+
+    fn workshop(&mut self) {
+        let r = self;
+        let up = Vec3::Y;
+        let long = FRONT - BACK;
+        r.quad(Mat::Plank, vec3(-HALF, 0.0, FRONT), Vec3::X * 2.0 * HALF, Vec3::Z * -long, 48.0);
+        r.quad(Mat::Plaster, vec3(-HALF, TOP, BACK), Vec3::X * 2.0 * HALF, Vec3::Z * long, 28.0);
+        for i in 0..6 {
+            let z = -2.75 + 1.15 * i as f32;
+            r.solid(Mat::Wood, vec3(-HALF, TOP - 0.17, z - 0.08), vec3(HALF, TOP + 0.01, z + 0.08), 34.0);
+        }
+        // Morning windows on the left.
+        let wide = WINDOWS[1] - WINDOWS[0];
+        let [mid, half, tall] = WINDOW;
+        for z in WINDOWS {
+            let o = vec3(-HALF, 0.0, z);
+            r.bay(Mat::Wall, Mat::Plaster, Some(Mat::Window), o, -Vec3::Z, wide, TOP, (half * 2.0, tall * 2.0), mid - tall, 0.28, 44.0);
+            r.frame(o, -Vec3::Z, half * 2.0, mid - tall, tall * 2.0);
+        }
+        let (a, b) = (WINDOWS[0] - wide * 0.5, WINDOWS[1] + wide * 0.5);
+        r.quad(Mat::Wall, vec3(-HALF, 0.0, a), Vec3::Z * (BACK - a), up * TOP, 40.0);
+        r.quad(Mat::Wall, vec3(-HALF, 0.0, FRONT), Vec3::Z * (b - FRONT), up * TOP, 28.0);
+        // The wall in front of the player, with a window to the garden.
+        let (wx, ww) = (-1.0, 2.0);
+        let o = vec3(wx, 0.0, BACK);
+        r.bay(Mat::Wall, Mat::Plaster, None, o, Vec3::X, ww, TOP, (1.02, 1.42), 1.02, 0.26, 60.0);
+        r.frame(o, Vec3::X, 1.02, 1.02, 1.42);
+        r.quad(Mat::Wall, vec3(-HALF, 0.0, BACK), Vec3::X * (HALF + wx - ww * 0.5), up * TOP, 44.0);
+        r.quad(Mat::Wall, vec3(wx + ww * 0.5, 0.0, BACK), Vec3::X * (HALF - wx - ww * 0.5), up * TOP, 60.0);
+        // Right wall, tiled around the kiln, and the wall behind the player.
+        let tile = -0.1;
+        r.quad(Mat::Wall, vec3(HALF, 0.0, BACK), Vec3::Z * (tile - BACK), up * TOP, 40.0);
+        r.quad(Mat::Tile, vec3(HALF, 0.0, tile), Vec3::Z * (FRONT - tile), up * TOP, 30.0);
+        r.quad(Mat::Wall, vec3(HALF, 0.0, FRONT), Vec3::X * -2.0 * HALF, up * TOP, 20.0);
+        // Lamps on cords.
+        for g in LAMPS {
+            r.turned(Mat::Metal, g, &[(0.006, 0.17), (0.006, TOP - g.y)], 6, 14.0);
+            r.turned(Mat::Trim, g, &[(0.20, 0.0), (0.17, 0.07), (0.10, 0.13), (0.03, 0.16), (0.03, 0.2), (0.0, 0.2)], 24, 36.0);
+            let ball: Vec<_> = (0..=8).map(|k| { let a = PI * k as f32 / 8.0; (0.07 * a.sin(), -0.02 - 0.07 * a.cos()) }).collect();
+            r.turned(Mat::Lamp, g, &ball, 16, 24.0);
+        }
+        // Workbench and shelves on the right of the window.
+        let (x0, x1) = (0.18, 2.5);
+        let deep = BACK + 0.56;
+        r.solid(Mat::Wood, vec3(x0, 0.80, BACK), vec3(x1, 0.86, deep), 56.0);
+        r.solid(Mat::Wood, vec3(x0 + 0.06, 0.68, deep - 0.09), vec3(x1 - 0.06, 0.80, deep - 0.05), 44.0);
+        r.solid(Mat::Wood, vec3(x0 + 0.05, 0.22, BACK), vec3(x1 - 0.05, 0.25, deep - 0.05), 40.0);
+        for x in [x0 + 0.04, x1 - 0.11] {
+            for z in [BACK + 0.02, deep - 0.11] { r.solid(Mat::Wood, vec3(x, 0.0, z), vec3(x + 0.07, 0.80, z + 0.07), 34.0); }
+        }
+        let shelves = [1.36, 1.84];
+        for y in shelves {
+            r.solid(Mat::Wood, vec3(x0 + 0.1, y - 0.035, BACK), vec3(x1 - 0.1, y, BACK + 0.27), 56.0);
+            for x in [x0 + 0.32, x1 - 0.36] { r.solid(Mat::Wood, vec3(x, y - 0.16, BACK), vec3(x + 0.035, y - 0.035, BACK + 0.2), 40.0); }
+        }
+        // What was made here before.
+        let z = BACK + 0.135;
+        type Made<'a> = (Vec3, f32, &'a [(f32, f32)], &'a [(f32, u8)], u8);
+        let pots: [Made; 15] = [
+            (vec3(0.50, shelves[0], z), 0.31, JUG, &[(0.20, 4), (0.24, 2), (0.56, 0), (0.60, 2), (0.64, 0), (0.68, 2), (2.0, 4)], 1),
+            (vec3(0.88, shelves[0], z), 0.29, TALL, &[(0.12, 7), (0.60, 1), (0.64, 2), (0.68, 1), (0.72, 2), (2.0, 1)], 0),
+            (vec3(1.26, shelves[0], z), 0.25, CUP, &[(0.34, 7), (0.40, 5), (0.74, 2), (0.82, 5), (2.0, 2)], 1),
+            (vec3(1.52, shelves[0], z), 0.25, CUP, &[(0.34, 7), (0.40, 5), (0.74, 2), (0.82, 5), (2.0, 2)], 1),
+            (vec3(1.98, shelves[0], z), 0.28, BOWL, &[(0.24, 4), (0.44, 3), (0.50, 4), (2.0, 3)], 0),
+            (vec3(0.60, shelves[1], z), 0.27, BOWL, &[(0.30, 7), (0.52, 6), (0.58, 2), (0.64, 6), (2.0, 2)], 0),
+            (vec3(1.05, shelves[1], z), 0.33, URN, &[(0.18, 0), (0.34, 2), (0.38, 0), (0.42, 2), (0.70, 0), (0.75, 2), (2.0, 0)], 2),
+            (vec3(1.46, shelves[1], z), 0.23, JUG, &[(0.30, 7), (2.0, 5)], 1),
+            (vec3(1.86, shelves[1], z), 0.32, TALL, &[(0.20, 4), (0.44, 7), (0.48, 4), (0.52, 7), (0.56, 4), (2.0, 7)], 0),
+            (vec3(0.46, 0.86, BACK + 0.26), 0.36, CUP, &[(0.12, 4), (2.0, 7)], 0),
+            (vec3(0.92, 0.86, BACK + 0.25), 0.38, URN, &[(0.26, 7), (0.30, 1), (0.54, 6), (0.58, 1), (2.0, 6)], 2),
+            (vec3(1.95, 0.86, BACK + 0.28), 0.42, BOWL, &[(0.18, 4), (0.40, 1), (0.46, 3), (0.52, 1), (2.0, 1)], 0),
+            (vec3(1.2, 0.25, BACK + 0.28), 0.5, BOWL, &[(0.40, 0), (0.46, 7), (2.0, 0)], 0),
+            (vec3(-1.95, 0.0, BACK + 0.45), 0.95, JUG, &[(0.30, 0), (0.34, 7), (0.58, 0), (0.62, 7), (0.66, 0), (0.70, 7), (2.0, 0)], 2),
+            (vec3(-1.30, 1.024, BACK + 0.02), 0.26, CUP, &[(0.30, 7), (0.36, 1), (2.0, 7)], 0),
+        ];
+        for (at, k, rings, bands, handles) in pots { r.pot(at, k, rings, bands, handles, 32, if k > 0.6 { 40.0 } else { 54.0 }); }
+        r.plant(vec3(-1.30, 1.024 + 0.12, BACK + 0.02), 0.20, 22, None, 3);
+        // Lumps of clay which wait on the bench.
+        r.pot(vec3(1.45, 0.86, BACK + 0.3), 0.12, &[(0.9, 0.0), (1.05, 0.25), (0.9, 0.7), (0.5, 0.98), (0.0, 1.05)], &[(2.0, 0)], 0, 20, 50.0);
         // The kiln: a brick block with a vaulted mouth and a chimney.
         let (kx, kz, kw, kh) = (KILN.x - 0.42, KILN.z, 1.5, 1.95);
-        r.bay(Mat::Kiln, Mat::Soot, Some(Mat::Fire), vec3(kx, 0.0, kz), Vec3::Z, kw, kh, (0.86, 0.98), KILN.y, 0.95, 60.0);
+        r.bay(Mat::Kiln, Mat::Soot, Some(Mat::Soot), vec3(kx, 0.0, kz), Vec3::Z, kw, kh, (0.86, 0.98), KILN.y, 0.95, 60.0);
         r.quad(Mat::Kiln, vec3(HALF, 0.0, kz - kw * 0.5), Vec3::X * (kx - HALF), up * kh, 34.0);
         r.quad(Mat::Kiln, vec3(kx, 0.0, kz + kw * 0.5), Vec3::X * (HALF - kx), up * kh, 34.0);
         r.solid(Mat::Trim, vec3(kx - 0.07, kh, kz - kw * 0.5 - 0.07), vec3(HALF, kh + 0.1, kz + kw * 0.5 + 0.07), 34.0);
         r.solid(Mat::Trim, vec3(kx - 0.12, KILN.y - 0.09, kz - 0.56), vec3(kx + 0.02, KILN.y - 0.004, kz + 0.56), 50.0);
-        r.turned(Mat::Kiln, vec3(KILN.x + 0.3, kh + 0.1, kz), &[(0.2, 0.0), (0.2, 1.1)], 16, 30.0);
-        // Things left standing around.
-        let pots: [(Vec3, f32, u8, &[(f32, f32)]); 6] = [
-            (vec3(-2.0, 0.0, -1.0), 0.95, 0, &[(0.13, 0.0), (0.24, 0.12), (0.30, 0.32), (0.27, 0.52), (0.15, 0.68), (0.10, 0.76), (0.11, 0.84), (0.15, 0.88), (0.13, 0.88), (0.08, 0.76), (0.0, 0.7)]),
-            (vec3(-1.45, 0.0, -0.55), 0.62, 1, &[(0.16, 0.0), (0.30, 0.10), (0.36, 0.26), (0.30, 0.42), (0.20, 0.50), (0.22, 0.55), (0.19, 0.55), (0.17, 0.5), (0.0, 0.45)]),
-            (vec3(2.02, 0.0, -0.75), 0.85, 2, &[(0.12, 0.0), (0.16, 0.2), (0.24, 0.5), (0.26, 0.72), (0.18, 0.88), (0.09, 0.96), (0.09, 1.05), (0.13, 1.1), (0.11, 1.1), (0.07, 1.0), (0.0, 0.95)]),
-            (vec3(1.62, 0.0, -0.3), 0.5, 3, &[(0.18, 0.0), (0.32, 0.14), (0.34, 0.3), (0.26, 0.46), (0.24, 0.5), (0.27, 0.54), (0.24, 0.54), (0.2, 0.46), (0.0, 0.4)]),
-            (vec3(-2.05, 0.0, -9.0), 1.2, 2, &[(0.16, 0.0), (0.30, 0.2), (0.33, 0.45), (0.2, 0.75), (0.13, 0.9), (0.18, 1.0), (0.15, 1.0), (0.0, 0.85)]),
-            (vec3(2.05, 0.0, -9.0), 1.2, 0, &[(0.16, 0.0), (0.30, 0.2), (0.33, 0.45), (0.2, 0.75), (0.13, 0.9), (0.18, 1.0), (0.15, 1.0), (0.0, 0.85)]),
-        ];
-        for (at, k, m, rings) in pots {
-            // More rings for a round outline.
-            let mut fine = Vec::new();
-            for i in 0..rings.len() - 1 {
-                let g = |j: isize| { let q = rings[(i as isize + j).clamp(0, rings.len() as isize - 1) as usize]; vec2(q.0, q.1) };
-                let (a, b, c, d) = (g(-1), g(0), g(1), g(2));
-                for s in 0..3 {
-                    let t = s as f32 / 3.0;
-                    let q = 0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t + (3.0 * b - a - 3.0 * c + d) * t * t * t);
-                    fine.push((q.x.max(0.0) * k, q.y * k));
-                }
-            }
-            fine.push((rings[rings.len() - 1].0 * k, rings[rings.len() - 1].1 * k));
-            r.turned(Mat::Pot(m), at, &fine, 24, 40.0);
-        }
-        r.pack();
-        r
+        r.turned(Mat::Kiln, vec3(KILN.x + 0.3, kh + 0.1, kz), &[(0.2, 0.0), (0.2, TOP - 2.05)], 16, 30.0);
     }
 
     /// Shelves of patches, tallest first.
@@ -423,11 +632,5 @@ impl Room {
     /// Place in the light map, in texels.
     pub fn texel(p: &Patch, u: f32, v: f32) -> Vec2 {
         vec2(p.map[0] as f32 + 0.5 + u * (p.map[2] - 1) as f32, p.map[1] as f32 + 0.5 + v * (p.map[3] - 1) as f32)
-    }
-}
-
-impl Default for Room {
-    fn default() -> Self {
-        Room::new()
     }
 }

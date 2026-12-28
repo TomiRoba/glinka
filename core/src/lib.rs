@@ -9,12 +9,15 @@ pub mod audio;
 pub mod draw;
 pub mod icons;
 pub mod lang;
+pub mod life;
+pub mod nature;
 pub mod order;
 pub mod paint;
 pub mod rng;
 pub mod room;
 pub mod save;
 pub mod scene;
+pub mod tattoo;
 pub mod ui;
 pub mod vase;
 

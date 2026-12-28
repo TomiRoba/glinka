@@ -8,20 +8,20 @@ use jni::objects::{JClass, JShortArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring};
 use jni::JNIEnv;
 use glinka_core::app::{App, Touch, Update};
-use glinka_core::audio::{Audio, Cue};
+use glinka_core::audio::{Air, Audio, Cue};
 use glinka_core::glow;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::Mutex;
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
 static AUDIO: Mutex<Option<Audio>> = Mutex::new(None);
-static SHARED: Mutex<Shared> = Mutex::new(Shared { cues: Vec::new(), music: 0.0, sound: 0.0, fire: 0.0 });
+static SHARED: Mutex<Shared> = Mutex::new(Shared { cues: Vec::new(), music: 0.0, sound: 0.0, air: Air::Meadow });
 
 struct Shared {
     cues: Vec<Cue>,
     music: f32,
     sound: f32,
-    fire: f32,
+    air: Air,
 }
 
 #[link(name = "EGL")]
@@ -91,7 +91,7 @@ export!(Java_io_github_tomiroba_pottery_Native_frame(env, dt: jfloat) -> jint {
         if a.save.haptics { a.ui.cues.iter().for_each(|c| bits |= i32::from(c.shake()) << 1); }
         let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         s.cues.append(&mut a.ui.cues);
-        (s.music, s.sound, s.fire) = (a.save.music, a.save.sound, a.fire());
+        (s.music, s.sound, s.air) = (a.save.music, a.save.sound, a.air());
         bits
     })
 });
@@ -140,7 +140,7 @@ export!(Java_io_github_tomiroba_pottery_Native_sound(env, rate: jint, out: JShor
     let audio = audio.get_or_insert_with(|| Audio::new(rate as u32));
     let cues = {
         let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        audio.set(s.music, s.sound, s.fire);
+        audio.set(s.music, s.sound, s.air);
         std::mem::take(&mut s.cues)
     };
     cues.into_iter().for_each(|c| audio.cue(c));

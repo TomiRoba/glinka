@@ -1,4 +1,4 @@
-//! Interface of clay. Everything is described anew in each frame; what moves
+//! Quiet, flat interface. Everything is described anew in each frame; what moves
 //! is remembered by springs, so every motion can be interrupted.
 
 use crate::audio::Cue;
@@ -20,10 +20,10 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
 }
 
 #[derive(Clone, Copy)]
-pub struct Theme { pub panel: Color, pub key: Color, pub ink: Color, pub soft: Color, pub main: Color, pub on_main: Color, pub accent: Color, pub on_accent: Color, pub gold: Color, pub light: [f32; 2], pub start: Color }
+pub struct Theme { pub panel: Color, pub key: Color, pub ink: Color, pub soft: Color, pub main: Color, pub on_main: Color, pub accent: Color, pub on_accent: Color, pub gold: Color, pub start: Color }
 
-pub const LIGHT: Theme = Theme { panel: rgb(0xF3EADB), key: rgb(0xE4D6C0), ink: rgb(0x3A3027), soft: rgb(0x7F6F5D), main: rgb(0xD8694A), on_main: rgb(0xFFF6EA), accent: rgb(0x2F7F78), on_accent: rgb(0xF6FFFB), gold: rgb(0xE3AE45), light: [-0.55, -0.83], start: rgb(0xEAD9BF) };
-pub const DARK: Theme = Theme { panel: rgb(0x263230), key: rgb(0x384744), ink: rgb(0xF2E8D7), soft: rgb(0xA3B2AB), main: rgb(0xE58A56), on_main: rgb(0x2B1710), accent: rgb(0x5DBBAA), on_accent: rgb(0x0F2320), gold: rgb(0xF0BE5C), light: [0.5, -0.86], start: rgb(0x1C2826) };
+pub const LIGHT: Theme = Theme { panel: rgb(0xF8F4ED), key: rgb(0xE9E1D5), ink: rgb(0x2B2622), soft: rgb(0x7A7067), main: rgb(0xB4552F), on_main: rgb(0xFFF8F0), accent: rgb(0x33594F), on_accent: rgb(0xF4F8F4), gold: rgb(0xC8923A), start: rgb(0xEFE8DD) };
+pub const DARK: Theme = Theme { panel: rgb(0x211D1A), key: rgb(0x38322D), ink: rgb(0xF3ECE2), soft: rgb(0xAA9F93), main: rgb(0xD9814F), on_main: rgb(0x23130A), accent: rgb(0x9DBFAE), on_accent: rgb(0x14211C), gold: rgb(0xE0B060), start: rgb(0x171412) };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
@@ -70,7 +70,7 @@ impl Spring {
 
 /// How fast a motion settles and whether it overshoots.
 pub const SNAPPY: (f32, f32) = (420.0, 34.0);
-pub const BOUNCY: (f32, f32) = (380.0, 19.0);
+pub const BOUNCY: (f32, f32) = (360.0, 31.0);
 pub const GENTLE: (f32, f32) = (130.0, 21.0);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -106,40 +106,25 @@ void main() { vU = aU; vH = aH; vD = aD; vC = aC; gl_Position = vec4(aP.x / uSiz
 
 const FS: &str = "
 varying vec2 vU; varying vec2 vH; varying vec4 vD; varying vec4 vC;
-uniform sampler2D uText; uniform sampler2D uIcons; uniform sampler2D uImage; uniform sampler2D uClay;
-uniform vec2 uLight; uniform vec2 uSize;
+uniform sampler2D uText; uniform sampler2D uIcons; uniform sampler2D uImage;
+uniform vec2 uSize;
 float box(vec2 p, vec2 h, float r) { vec2 q = abs(p) - h + r; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }
-vec3 clay(vec3 c, vec2 n, float h) {
-  float l = dot(n, uLight);
-  float up = sqrt(max(1.0 - dot(n, n), 0.0));
-  c *= 1.0 + 0.30 * l - 0.10 * (1.0 - up);
-  float s = max(dot(normalize(vec3(n, up + 0.05)), normalize(vec3(uLight * 0.72, 0.75))), 0.0);
-  return c + 0.16 * pow(s, 22.0) * h;
-}
 void main() {
   float k = vD.w;
   vec4 c = vC;
   if (k < 0.5) {
     c.a *= texture2D(uText, vU).r;
   } else if (k < 1.5) {
-    /* Clay slab: uneven edge, rounded rim, finger marks. */
-    vec4 g = texture2D(uClay, vU / 150.0 + vC.rg);
-    float d = box(vU, vH, vD.x) + (g.a - 0.5) * 0.9;
+    /* A plain surface with a hairline of light along its upper edge. */
+    float d = box(vU, vH, vD.x);
     c.a *= clamp(0.5 - d, 0.0, 1.0);
-    vec2 q = abs(vU) - vH + vD.x;
-    vec2 n = (q.x > 0.0 && q.y > 0.0) ? normalize(q) : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
-    n *= sign(vU);
-    float t = clamp(1.0 + d / vD.y, 0.0, 1.0);
-    n = n * t * t * 0.95 + (g.rg - 0.5) * 0.14 * (1.0 - t);
-    c.rgb = clay(c.rgb, n, 1.0) * (0.985 + 0.03 * g.a);
+    c.rgb += vD.y * clamp(d + 1.8, 0.0, 1.0) * clamp(0.5 - vU.y / vH.y, 0.0, 1.0);
   } else if (k < 2.5) {
     float d = box(vU, vH, vD.x);
     float a = clamp(0.5 - d / vD.y * 0.5, 0.0, 1.0);
     c.a *= a * a;
   } else if (k < 3.5) {
-    vec4 g = texture2D(uIcons, vU);
-    c.a *= g.a;
-    c.rgb = clay(c.rgb, (g.rg - 0.5) * 1.7 * vD.x, vD.x);
+    c.a *= texture2D(uIcons, vU).a;
   } else if (k < 4.5) {
     vec4 g = texture2D(uImage, vU);
     c = vec4(g.rgb, g.a) * c.a;
@@ -152,8 +137,6 @@ void main() {
     float a = atan(vU.x, -vU.y) / 6.28318 + 0.5; a = fract(a + 0.5);
     float d = abs(r - vH.x + vD.x) - vD.x;
     c.a *= clamp(0.5 - d, 0.0, 1.0) * step(vD.y, a) * step(a, vD.z);
-    float t = clamp((r - vH.x + vD.x) / vD.x, -1.0, 1.0);
-    c.rgb = clay(c.rgb, normalize(vU + 0.0001) * t * 0.8, 1.0);
   } else if (k < 7.5) {
     c.a *= vU.y * vU.y;
   } else {
@@ -172,7 +155,7 @@ struct Glyph { uv: [f32; 4], x: f32, y: f32, w: f32, h: f32 }
 
 struct Batch { first: usize, clip: Option<Rect>, image: Option<glow::Texture> }
 
-struct Card { program: Program, buffer: Buffer, text: glow::Texture, icons: glow::Texture, clay: glow::Texture, icon_size: [f32; 2] }
+struct Card { program: Program, buffer: Buffer, text: glow::Texture, icons: glow::Texture, icon_size: [f32; 2] }
 
 pub struct Ui {
     card: Option<Card>,
@@ -232,20 +215,10 @@ impl Ui {
         let program = Program::new(gl, "", VS, FS, &["aP", "aU", "aH", "aD", "aC"])?;
         let (w, h, data) = icons::atlas(&self.fonts[1]);
         let icons = texture(gl, w, h, 4, Some(&data), Wrap::Clamp, false);
-        let mut r = crate::rng::Rng::new(1);
-        // Finger marks for slabs: a few soft waves which repeat.
-        let waves: Vec<[f32; 4]> = (0..14).map(|_| [(r.below(9) as f32) - 4.0, (r.below(9) as f32) - 4.0, r.range(0.0, std::f32::consts::TAU), r.range(0.4, 1.0)]).collect();
-        let n = 128;
-        let hgt = |x: usize, y: usize| waves.iter().map(|w| ((w[0] * (x % n) as f32 + w[1] * (y % n) as f32) / n as f32 * std::f32::consts::TAU + w[2]).sin() * w[3]).sum::<f32>() / 7.0;
-        let clay: Vec<u8> = (0..n * n).flat_map(|i| {
-            let (x, y) = (i % n, i / n);
-            [(hgt(x, y) - hgt(x + 1, y)) * 4.0 + 0.5, (hgt(x, y) - hgt(x, y + 1)) * 4.0 + 0.5, 0.0, hgt(x, y) * 0.5 + 0.5].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8)
-        }).collect();
-        let clay = texture(gl, n, n, 4, Some(&clay), Wrap::Repeat, true);
         let text = texture(gl, TEXT, TEXT, 1, Some(&vec![0; TEXT * TEXT]), Wrap::Clamp, false);
         self.glyphs.clear();
         self.pen = [1, 1, 0];
-        self.card = Some(Card { program, buffer: Buffer::new(gl), text, icons, clay, icon_size: [w as f32, h as f32] });
+        self.card = Some(Card { program, buffer: Buffer::new(gl), text, icons, icon_size: [w as f32, h as f32] });
         Ok(())
     }
 
@@ -398,10 +371,9 @@ impl Ui {
         self.push(p, u, half, [(radius * self.px).min(half[0]).min(half[1]), second * self.px, 0.0, kind], c);
     }
 
-    /// Slab of clay with rounded rim.
+    /// Surface with round corners.
     pub fn slab(&mut self, r: Rect, radius: f32, c: Color) {
-        let bevel = (r.w.min(r.h) * 0.28).clamp(2.0, 11.0);
-        self.shape(r, 1.0, radius, bevel, 1.5, c);
+        self.shape(r, 1.0, radius, 0.07 / self.px, 1.0, c);
     }
     pub fn shadow(&mut self, r: Rect, radius: f32, soft: f32, a: f32) {
         self.shape(r.moved(0.0, soft * 0.35), 2.0, radius, soft, soft, [0.07, 0.05, 0.04, a]);
@@ -415,6 +387,18 @@ impl Ui {
         let h = e * self.px;
         let p = [[m[0] - e, m[1] - e], [m[0] + e, m[1] - e], [m[0] + e, m[1] + e], [m[0] - e, m[1] + e]];
         self.push(p, [[-h, -h], [h, -h], [h, h], [-h, h]], [radius * self.px; 2], [thick * 0.5 * self.px, from, to, 6.0], c);
+    }
+    /// Line with round ends.
+    pub fn line(&mut self, a: [f32; 2], b: [f32; 2], w: f32, c: Color) {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = dx.hypot(dy).max(1e-4);
+        let (dx, dy) = (dx / l, dy / l);
+        let m = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let (hx, hy) = ((l + w) * 0.5, w * 0.5);
+        let e = 1.0;
+        let corner = |x: f32, y: f32| ([m[0] + dx * x - dy * y, m[1] + dy * x + dx * y], [x * self.px, y * self.px]);
+        let q = [corner(-hx - e, -hy - e), corner(hx + e, -hy - e), corner(hx + e, hy + e), corner(-hx - e, hy + e)];
+        self.push(q.map(|q| q.0), q.map(|q| q.1), [hx * self.px, hy * self.px], [hy * self.px, 0.0, 0.0, 5.0], c);
     }
     /// Colour that grows stronger towards the second edge.
     pub fn veil(&mut self, r: Rect, up: bool, c: Color) {
@@ -453,6 +437,12 @@ impl Ui {
     }
     pub fn pattern(&mut self, n: u8, r: Rect, c: Color) {
         self.cell(icons::COUNT + icons::LETTERS.chars().count() + n as usize, r, 0.0, 0.6, c);
+    }
+    pub fn tattoo(&mut self, n: u8, r: Rect, c: Color) {
+        self.pattern(crate::paint::PATTERNS as u8 + n, r, c);
+    }
+    pub fn relief(&mut self, n: u8, r: Rect, c: Color) {
+        self.pattern((crate::paint::PATTERNS + crate::tattoo::COUNT) as u8 + n, r, c);
     }
     pub fn image(&mut self, t: glow::Texture, r: Rect, uv: [f32; 4]) {
         let clip = self.clips.last().copied();
@@ -575,9 +565,9 @@ impl Ui {
     /// Round key with an icon.
     pub fn key(&mut self, name: u64, r: Rect, icon: Icon, back: Color, ink: Color) -> bool {
         let (k, click) = self.press(name, r);
-        let q = r.scale(1.0 - 0.09 * k);
-        self.shadow(q, q.h * 0.36, 10.0, 0.30 * (1.0 - 0.6 * k.clamp(0.0, 1.0)));
-        self.slab(q, q.h * 0.36, back);
+        let q = r.scale(1.0 - 0.05 * k);
+        self.shadow(q, q.h * 0.30, 10.0, 0.22 * (1.0 - 0.6 * k.clamp(0.0, 1.0)));
+        self.slab(q, q.h * 0.30, back);
         self.icon(icon, q.mid(), q.h * 0.56, ink);
         click
     }
@@ -585,9 +575,9 @@ impl Ui {
     /// Wide key with an icon and a text.
     pub fn button(&mut self, gl: &Gl, name: u64, r: Rect, icon: Option<Icon>, s: &str, back: Color, ink: Color) -> bool {
         let (k, click) = self.press(name, r);
-        let q = r.scale(1.0 - 0.05 * k);
-        self.shadow(q, q.h * 0.4, 14.0, 0.32 * (1.0 - 0.6 * k.clamp(0.0, 1.0)));
-        self.slab(q, q.h * 0.42, back);
+        let q = r.scale(1.0 - 0.03 * k);
+        self.shadow(q, q.h * 0.28, 12.0, 0.22 * (1.0 - 0.6 * k.clamp(0.0, 1.0)));
+        self.slab(q, q.h * 0.28, back);
         let size = (r.h * 0.36).min(21.0);
         let gap = if icon.is_some() { q.h * 0.46 + 8.0 } else { 0.0 };
         let max = q.w - 30.0 - gap;
@@ -607,19 +597,19 @@ impl Ui {
         for i in 0..n { self.flat(rect(bar.x + r + w * i as f32 - 0.25, bar.y, w + 0.5, bar.h), 0.0, color(i as f32 / (n - 1) as f32)); }
     }
 
-    /// Bar with a clay ball. `steps` above zero makes it snap. Returns the new value while it is moved.
+    /// Bar with a knob. `steps` above zero makes it snap. Returns the new value while it is moved.
     pub fn slider(&mut self, gl: &Gl, name: u64, r: Rect, s: &str, v: f32, steps: u32, track: Option<[Color; 3]>) -> Option<f32> {
         let t = self.theme;
         self.label(gl, s, r.x + 2.0, r.y + 7.0, 12.5, r.w - 4.0, Face::Text, Align::Left, t.soft);
-        let bar = rect(r.x, r.y + 19.0, r.w, 13.0);
+        let bar = rect(r.x, r.y + 22.0, r.w, if track.is_some() { 12.0 } else { 6.0 });
         // Bit 41 tells lists not to take the finger away.
         let me = name | 1 << 41;
-        let held = self.grab(me, bar.grow(9.0));
+        let held = self.grab(me, bar.grow(12.0));
         let grown = self.spring(name, if held && self.p.down { 1.0 } else { 0.0 }, BOUNCY);
         if let Some(c) = track {
             self.gradient(bar, 22, |k| if k < 0.5 { mix(c[0], c[1], k * 2.0) } else { mix(c[1], c[2], k * 2.0 - 1.0) });
         } else {
-            self.slab(bar, 6.5, mix(t.key, t.ink, 0.10));
+            self.flat(bar, 3.0, mix(t.key, t.ink, 0.10));
         }
         let mut out = None;
         let room = bar.w - 24.0;
@@ -632,24 +622,24 @@ impl Ui {
         }
         let shown = self.spring(name ^ 0x55, out.unwrap_or(v), SNAPPY).clamp(-0.05, 1.05);
         let x = bar.x + 12.0 + room * shown;
-        if track.is_none() { self.slab(rect(bar.x, bar.y, (x - bar.x).max(13.0), bar.h), 6.5, t.accent); }
-        let d = 25.0 + 5.0 * grown;
+        if track.is_none() { self.flat(rect(bar.x, bar.y, (x - bar.x).max(6.0), bar.h), 3.0, t.accent); }
+        let d = 22.0 + 4.0 * grown;
         let ball = rect(x - d * 0.5, bar.y + bar.h * 0.5 - d * 0.5, d, d);
         self.shadow(ball, d * 0.5, 7.0, 0.35);
-        self.slab(ball, d * 0.5, if track.is_some() { t.panel } else { mix(t.accent, t.on_accent, 0.75) });
+        self.slab(ball, d * 0.5, [1.0, 0.99, 0.97, 1.0]);
         out
     }
 
     /// Row of choices with a slab that slides to the chosen one. Bounce as in Cosmos' theme switcher (Open UI 1463945321).
     pub fn choice(&mut self, gl: &Gl, name: u64, r: Rect, items: &[(Option<Icon>, &str)], at: usize) -> Option<usize> {
         let t = self.theme;
-        self.flat(r, r.h * 0.42, fade(mix(t.key, t.ink, 0.10), 0.75));
+        self.flat(r, r.h * 0.30, t.key);
         let w = r.w / items.len() as f32;
         let x = self.spring(name, at as f32, BOUNCY);
         let v = self.springs[&name].v.abs();
         // Stretches while it moves like something soft.
         let more = (v * 0.012).min(0.16) * w;
-        self.slab(rect(r.x + w * x + 3.0 - more * 0.5, r.y + 3.0 + more * 0.05, w - 6.0 + more, r.h - 6.0 - more * 0.1), r.h * 0.36, t.accent);
+        self.slab(rect(r.x + w * x + 3.0 - more * 0.5, r.y + 3.0 + more * 0.05, w - 6.0 + more, r.h - 6.0 - more * 0.1), r.h * 0.24, t.accent);
         let mut out = None;
         for (i, (icon, s)) in items.iter().enumerate() {
             let q = rect(r.x + w * i as f32, r.y, w, r.h);
@@ -686,12 +676,10 @@ impl Ui {
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             p.bind(gl);
             p.v2(gl, "uSize", [w, h]);
-            p.v2(gl, "uLight", self.theme.light);
-            for (i, n) in ["uText", "uIcons", "uImage", "uClay"].into_iter().enumerate() { p.i(gl, n, i as i32); }
+            for (i, n) in ["uText", "uIcons", "uImage"].into_iter().enumerate() { p.i(gl, n, i as i32); }
             bind(gl, 0, Some(card.text));
             bind(gl, 1, Some(card.icons));
-            bind(gl, 2, Some(card.clay));
-            bind(gl, 3, Some(card.clay));
+            bind(gl, 2, Some(card.icons));
             card.buffer.bind(gl, &LAYOUT);
             for i in 0..self.batches.len() {
                 let b = &self.batches[i];

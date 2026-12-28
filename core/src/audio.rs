@@ -1,6 +1,6 @@
-//! Music and sounds. Everything is made by a small synthesiser: soft mallets
-//! and round basses, as if the instruments were made of plasticine, playing in
-//! the echo of the old bath.
+//! Music and sounds. Everything is made by a small synthesiser: slow pads, a
+//! few notes of a felt piano and a kalimba in a large, soft echo, and around
+//! them what one hears at the place: wind, birds, crickets, a ticking clock.
 //!
 //! `Audio::fill` runs on the sound thread of the platform.
 
@@ -14,7 +14,10 @@ pub enum Cue {
     Squish(f32),
     /// Steps of a slider, with its place.
     Notch(f32),
-    Pop, Door, Heat, Ready, Out, Brush, Dip, Stamp, Coin, Bid(u8), Gavel, Star(u8), Win, Paper,
+    Pop, Door, Out,
+    /// The clock while a vase is baked, from slow to fast, and its bell.
+    Tick(f32), Bell,
+    Meow, Brush, Dip, Stamp, Coin, Bid(u8), Gavel, Star(u8), Win, Paper,
     /// The first moment of the game.
     Hello,
 }
@@ -23,8 +26,8 @@ impl Cue {
     /// How strongly the phone should shake, 0 to 2.
     pub fn shake(self) -> u8 {
         match self {
-            Cue::Pop | Cue::Gavel | Cue::Out | Cue::Win | Cue::Refuse | Cue::Dip | Cue::Stamp | Cue::Door | Cue::Ready => 2,
-            Cue::Tap | Cue::Toggle | Cue::Notch(_) | Cue::Star(_) | Cue::Bid(_) | Cue::Coin | Cue::Open => 1,
+            Cue::Pop | Cue::Gavel | Cue::Out | Cue::Win | Cue::Refuse | Cue::Dip | Cue::Stamp | Cue::Door | Cue::Bell => 2,
+            Cue::Tap | Cue::Toggle | Cue::Notch(_) | Cue::Star(_) | Cue::Bid(_) | Cue::Coin | Cue::Open | Cue::Tick(_) => 1,
             _ => 0,
         }
     }
@@ -36,7 +39,11 @@ enum Wave {
     Mallet,
     /// Plucked tongue of metal, very soft.
     Kalimba,
+    /// Piano with felt before its strings.
+    Felt,
     Pad, Bass, Sine, Noise,
+    /// A cat.
+    Voice,
     /// Sine with a wet vowel to it.
     Squash,
 }
@@ -54,16 +61,16 @@ fn sine(p: f32) -> f32 {
     -(0.225 * (y * y.abs() - y) + y)
 }
 
-struct Echo { buf: Vec<f32>, i: usize, low: f32 }
+struct Echo { buf: Vec<f32>, i: usize, low: f32, back: f32 }
 
 impl Echo {
     fn new(rate: f32, ms: f32) -> Echo {
-        Echo { buf: vec![0.0; (rate * ms / 1000.0) as usize], i: 0, low: 0.0 }
+        Echo { buf: vec![0.0; (rate * ms / 1000.0) as usize], i: 0, low: 0.0, back: 0.905 }
     }
     fn comb(&mut self, x: f32) -> f32 {
         let y = self.buf[self.i];
         self.low += (y - self.low) * 0.42;
-        self.buf[self.i] = x + self.low * 0.86;
+        self.buf[self.i] = x + self.low * self.back;
         self.i = (self.i + 1) % self.buf.len();
         y
     }
@@ -75,14 +82,20 @@ impl Echo {
     }
 }
 
-struct Song { bpm: f32, chords: &'static [[i8; 4]], scale: &'static [i8], lead: Wave }
+struct Song { bpm: f32, chords: &'static [[i8; 5]], scale: &'static [i8] }
 
 /// The tunes make themselves up over these chords, so they never repeat exactly.
-const SONGS: [Song; 3] = [
-    Song { bpm: 72.0, chords: &[[41, 57, 60, 64], [40, 55, 59, 62], [38, 57, 60, 65], [43, 55, 59, 65], [41, 57, 60, 67], [45, 55, 60, 64], [38, 53, 57, 60], [43, 53, 57, 62]], scale: &[60, 62, 64, 67, 69, 72, 74, 76, 79], lead: Wave::Mallet },
-    Song { bpm: 64.0, chords: &[[46, 58, 62, 65], [43, 58, 62, 67], [39, 58, 62, 67], [41, 57, 60, 63], [46, 57, 62, 65], [38, 57, 60, 65], [39, 55, 58, 62], [41, 55, 60, 65]], scale: &[62, 65, 67, 70, 72, 74, 77, 79, 82], lead: Wave::Kalimba },
-    Song { bpm: 80.0, chords: &[[43, 59, 62, 66], [40, 59, 62, 67], [36, 59, 64, 67], [38, 57, 60, 66], [43, 57, 62, 66], [47, 57, 62, 66], [36, 55, 59, 64], [38, 55, 60, 64]], scale: &[62, 64, 67, 69, 71, 74, 76, 79, 81], lead: Wave::Mallet },
+const SONGS: [Song; 4] = [
+    // Wide chords which change by one or two notes only.
+    Song { bpm: 52.0, chords: &[[41, 53, 60, 64, 67], [38, 53, 60, 64, 69], [43, 55, 59, 62, 69], [36, 55, 60, 64, 71]], scale: &[60, 64, 65, 67, 69, 72, 74, 76, 79, 81] },
+    Song { bpm: 48.0, chords: &[[46, 58, 62, 65, 69], [43, 58, 62, 65, 70], [39, 58, 63, 67, 70], [41, 57, 60, 65, 67]], scale: &[62, 65, 67, 69, 70, 72, 74, 77, 79, 82] },
+    Song { bpm: 54.0, chords: &[[38, 57, 62, 66, 69], [35, 57, 62, 66, 73], [43, 59, 62, 66, 69], [45, 57, 61, 64, 71]], scale: &[62, 64, 66, 69, 71, 73, 74, 76, 78, 81] },
+    Song { bpm: 50.0, chords: &[[40, 55, 59, 62, 66], [36, 55, 59, 64, 67], [43, 55, 59, 62, 69], [38, 54, 57, 62, 66]], scale: &[62, 64, 66, 67, 69, 71, 74, 76, 78, 79] },
 ];
+
+/// Where one is, for what can be heard there.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Air { #[default] Meadow, MeadowNight, Workshop, WorkshopNight }
 
 pub struct Audio {
     rate: f32,
@@ -97,28 +110,33 @@ pub struct Audio {
     last: usize,
     music: f32,
     sound: f32,
-    fire: f32,
-    fire_now: f32,
+    air: Air,
+    /// Wind, water, crickets, and how near they are.
+    near: [f32; 3],
+    clock: f32,
+    bird: f32,
+    beat: f32,
     gain: f32,
     squish: f32,
-    low: [f32; 4],
+    tick: bool,
+    voice: f32,
+    low: [f32; 8],
     rng: Rng,
 }
 
 impl Audio {
     pub fn new(rate: u32) -> Audio {
         let r = rate as f32;
-        let make = |d: f32| [31.7, 38.3, 43.1, 47.9].iter().map(|m| Echo::new(r, m + d)).collect::<Vec<_>>();
-        let pass = |d: f32| vec![Echo::new(r, 5.1 + d), Echo::new(r, 1.7 + d)];
+        let make = |d: f32| [53.3, 61.7, 71.9, 79.1].iter().map(|m| Echo::new(r, m + d)).collect::<Vec<_>>();
+        let pass = |d: f32| vec![Echo::new(r, 11.3 + d), Echo::new(r, 3.7 + d)];
         Audio {
-            rate: r, notes: Vec::with_capacity(72), combs: [make(0.0), make(0.9)], passes: [pass(0.0), pass(0.3)], song: 0, bar: 0, wait: 1.6, motif: Vec::new(), last: 4,
-            music: 0.7, sound: 0.8, fire: 0.0, fire_now: 0.0, gain: 0.0, squish: 0.0, low: [0.0; 4], rng: Rng::new(2024),
+            rate: r, notes: Vec::with_capacity(96), combs: [make(0.0), make(1.9)], passes: [pass(0.0), pass(0.3)], song: 0, bar: 0, wait: 1.6, motif: Vec::new(), last: 4,
+            music: 0.7, sound: 0.8, air: Air::Meadow, near: [0.0; 3], clock: 0.0, bird: 2.5, beat: 0.0, gain: 0.0, squish: 0.0, tick: false, voice: 0.6, low: [0.0; 8], rng: Rng::new(2024),
         }
     }
 
-    /// `fire` is how loud the kiln burns.
-    pub fn set(&mut self, music: f32, sound: f32, fire: f32) {
-        (self.music, self.sound, self.fire) = (music, sound, fire);
+    pub fn set(&mut self, music: f32, sound: f32, air: Air) {
+        (self.music, self.sound, self.air) = (music, sound, air);
     }
 
     fn play(&mut self, wave: Wave, at: f32, f: (f32, f32), attack: f32, len: f32, vol: f32) {
@@ -152,8 +170,16 @@ impl Audio {
             Cue::Notch(t) => { let f = pitch(60.0 + (t * 24.0).round()); self.play(Mallet, 0.0, (f, f), 0.002, 0.12, 0.11) }
             Cue::Pop => { self.play(Squash, 0.0, (240.0, 760.0), 0.003, 0.09, 0.42); self.tune(Mallet, &[(0.04, 76.0)], 0.35, 0.14) }
             Cue::Door => { self.play(Noise, 0.0, (240.0, 120.0), 0.02, 0.4, 0.5); self.play(Sine, 0.02, (95.0, 55.0), 0.004, 0.3, 0.6) }
-            Cue::Heat => self.play(Noise, 0.0, (300.0, 1400.0), 0.3, 0.9, 0.35),
-            Cue::Ready => self.tune(Kalimba, &[(0.0, 84.0), (0.14, 88.0), (0.28, 84.0), (0.42, 88.0)], 0.7, 0.24),
+            Cue::Tick(k) => {
+                // The two halves of a clock's step sound different.
+                self.tick = !self.tick;
+                let f = if self.tick { 1.0 } else { 0.78 } * (1.0 + 0.12 * k) * r.sqrt();
+                self.play(Noise, 0.0, (5200.0 * f, 2600.0 * f), 0.0006, 0.022, 0.9);
+                self.play(Sine, 0.0, (2350.0 * f, 2100.0 * f), 0.0006, 0.030, 0.17);
+                self.play(Sine, 0.0, (840.0 * f, 700.0 * f), 0.001, 0.045, 0.24);
+            }
+            Cue::Bell => for (n, v, l) in [(88.0, 0.20, 2.4), (100.0, 0.09, 1.6), (95.1, 0.06, 1.2), (107.4, 0.04, 0.7)] { self.play(Kalimba, 0.0, (pitch(n), pitch(n)), 0.001, l, v); },
+            Cue::Meow => { let f = self.rng.range(430.0, 560.0); self.play(Voice, 0.0, (f, f), 0.07, self.voice, 0.10); self.voice = self.rng.range(0.42, 0.8); }
             Cue::Out => { self.play(Noise, 0.0, (1800.0, 300.0), 0.02, 0.5, 0.3); self.tune(Mallet, &[(0.1, 67.0), (0.2, 72.0), (0.3, 76.0)], 0.9, 0.26) }
             Cue::Brush => { let f = 1500.0 * r; self.play(Noise, 0.0, (f, f * 0.7), 0.04, 0.12, 0.07) }
             Cue::Dip => { for i in 0..4 { let f = self.rng.range(300.0, 620.0); self.play(Sine, 0.05 * i as f32, (f, f * 1.7), 0.004, 0.07, 0.22) } self.play(Noise, 0.0, (700.0, 300.0), 0.02, 0.25, 0.2) }
@@ -171,6 +197,7 @@ impl Audio {
         }
     }
 
+    /// The next two bars: one chord, and a few notes above it.
     fn compose(&mut self) {
         let s = &SONGS[self.song];
         let beat = 60.0 / s.bpm;
@@ -179,47 +206,84 @@ impl Audio {
             self.notes.push(Note { wave, f0: pitch(n), f1: pitch(n), at: -at, attack, len, vol, pan, phase: 0.0, low: 0.0, band: 0.0, music: true });
         };
         let r = &mut self.rng;
-        add(Wave::Bass, 0.0, c[0] as f32, beat * 2.2, 0.34, 0.0, 0.02);
-        if r.chance(0.7) { add(Wave::Bass, beat * 2.5, c[0] as f32 + if r.chance(0.3) { 7.0 } else { 0.0 }, beat * 1.3, 0.24, 0.0, 0.02); }
-        for (i, n) in c[1..].iter().enumerate() { add(Wave::Pad, 0.0, *n as f32, beat * 4.6, 0.055, [-0.6, 0.0, 0.6][i], 0.9); }
-        // Rolling accompaniment.
-        for i in 0..8 {
-            if i % 2 == 1 && r.chance(0.45) { continue }
-            let n = c[1 + [0, 1, 2, 1, 0, 2, 1, 2][i]] as f32;
-            let late = if i % 2 == 1 { beat * 0.08 } else { 0.0 };
-            add(Wave::Mallet, beat * 0.5 * i as f32 + late + r.range(0.0, 0.012), n, 0.55, 0.085 + r.unit() * 0.03, -0.35, 0.004);
+        let whole = beat * 8.0;
+        add(Wave::Bass, 0.0, c[0] as f32, whole * 0.95, 0.17, 0.0, 0.7);
+        for (i, n) in c[1..].iter().enumerate() { add(Wave::Pad, r.range(0.0, 0.8), *n as f32, whole * 1.45, 0.050, [-0.8, 0.5, -0.3, 0.8][i], 2.6); }
+        if self.bar % 2 == 1 { add(Wave::Pad, 1.5, c[4] as f32 + 12.0, whole * 1.2, 0.013, 0.2, 3.5); }
+        // The chord is laid down slowly, sometimes left out.
+        if self.bar > 0 && r.chance(0.8) {
+            let mut at = 0.0;
+            for n in &c[1..] {
+                add(Wave::Felt, at + r.range(0.0, 0.03), *n as f32, 4.5, 0.060 + r.unit() * 0.02, -0.35, 0.006);
+                at += beat * r.pick(&[0.5, 0.5, 1.0]);
+            }
         }
-        // Every phrase of four bars takes up the motif, answers it and rests.
-        if self.bar % 4 == 0 && (self.bar % 8 == 0 || self.motif.is_empty()) {
+        // A motif of a few notes which returns, changed a little.
+        if self.bar % 4 == 1 || self.motif.is_empty() {
             self.motif.clear();
-            let mut at = if r.chance(0.5) { 0.0 } else { 0.5 };
-            while at < 3.5 {
-                let step = r.pick(&[-2i32, -1, -1, 1, 1, 2]);
-                self.last = (self.last as i32 + step).clamp(0, s.scale.len() as i32 - 1) as usize;
+            let mut at = r.pick(&[1.0, 1.5, 2.0]);
+            while at < 6.5 {
+                let step = r.pick(&[-2i32, -1, -1, 1, 1, 2, 3]);
+                self.last = (self.last as i32 + step).clamp(1, s.scale.len() as i32 - 1) as usize;
                 self.motif.push((at, self.last));
-                at += r.pick(&[0.5, 0.5, 1.0, 1.0, 1.5]);
+                at += r.pick(&[0.5, 1.0, 1.0, 1.5, 2.0]);
             }
         }
-        if self.bar >= 2 && self.bar % 4 != 3 {
-            let shift = [0i32, 1, -1][self.bar % 4 % 3];
+        if self.bar >= 1 && self.bar % 4 != 0 {
+            let shift = [0i32, 0, 1, -1][self.bar % 4];
+            let lead = if self.song % 2 == 0 { Wave::Felt } else { Wave::Kalimba };
             for (at, k) in self.motif.iter().copied() {
-                if self.bar % 4 == 2 && at > 2.0 { break }
-                let k = (k as i32 + shift).clamp(0, s.scale.len() as i32 - 1) as usize;
-                let n = s.scale[k] as f32 + if s.lead == Wave::Kalimba { 0.0 } else { 12.0 };
-                add(s.lead, at * beat + r.range(0.0, 0.015), n, 1.3, 0.15 + r.unit() * 0.03, 0.3, 0.004);
+                if r.chance(0.2) { continue }
+                let n = s.scale[(k as i32 + shift).clamp(0, s.scale.len() as i32 - 1) as usize] as f32;
+                let up = if r.chance(0.25) { 12.0 } else { 0.0 };
+                add(lead, at * beat + r.range(0.0, 0.03), n + up, 4.0, (0.085 + r.unit() * 0.03) * if up > 0.0 { 0.6 } else { 1.0 }, 0.35, 0.005);
             }
         }
-        // A drop of water now and then.
-        if r.chance(0.35) {
-            let at = r.range(0.0, beat * 4.0);
-            let f = r.range(900.0, 1700.0);
-            self.notes.push(Note { wave: Wave::Sine, f0: f, f1: f * 1.6, at: -at, attack: 0.002, len: 0.06, vol: 0.06, pan: r.range(-0.8, 0.8), phase: 0.0, low: 0.0, band: 0.0, music: true });
-        }
+        // Small bells far away.
+        if r.chance(0.5) { let n = r.pick(s.scale) as f32 + 24.0; add(Wave::Kalimba, r.range(2.0, whole), n, 3.0, 0.016, r.range(-0.9, 0.9), 0.004); }
         self.bar += 1;
-        self.wait += beat * 4.0;
-        if self.bar % 32 == 0 {
+        self.wait += whole;
+        if self.bar % 16 == 0 {
             self.song = (self.song + 1) % SONGS.len();
-            self.wait += 3.0;
+            self.wait += 4.0;
+        }
+    }
+
+    /// Birds by day, an owl by night, the clock on the wall.
+    fn around(&mut self, dt: f32) {
+        self.bird -= dt;
+        self.clock += dt;
+        let indoors = matches!(self.air, Air::Workshop | Air::WorkshopNight);
+        let mut add = |f: (f32, f32), at: f32, attack: f32, len: f32, vol: f32, pan: f32, wave: Wave| if self.notes.len() < 70 {
+            self.notes.push(Note { wave, f0: f.0, f1: f.1, at: -at, attack, len, vol, pan, phase: 0.0, low: 0.0, band: 0.0, music: false });
+        };
+        if indoors && self.clock >= 1.0 {
+            self.tick = !self.tick;
+            let f = if self.tick { 1.0 } else { 0.8 };
+            add((2600.0 * f, 1500.0 * f), 0.0, 0.001, 0.02, 0.16, -0.2, Wave::Noise);
+            add((620.0 * f, 560.0 * f), 0.0, 0.001, 0.035, 0.025, -0.2, Wave::Sine);
+        }
+        if self.clock >= 1.0 { self.clock = (self.clock - 1.0).min(0.5); }
+        if self.bird > 0.0 { return }
+        let r = &mut self.rng;
+        let (pan, far) = (r.range(-0.95, 0.95), r.range(0.35, 1.0) * if indoors { 0.35 } else { 1.0 });
+        self.bird = r.range(1.6, 7.0);
+        if matches!(self.air, Air::MeadowNight | Air::WorkshopNight) {
+            // An owl, seldom.
+            self.bird = r.range(14.0, 34.0);
+            for (at, len) in [(0.0, 0.32), (0.55, 0.16), (0.78, 0.55)] { add((372.0, 352.0), at, 0.06, len, 0.045 * far, pan, Wave::Sine); }
+            return;
+        }
+        let v = 0.034 * far;
+        match r.below(5) {
+            // Two falling tones like a great tit.
+            0 => { let f = r.range(3300.0, 4300.0); for i in 0..2 + r.below(3) { let t = i as f32 * 0.33; add((f, f * 0.99), t, 0.02, 0.13, v, pan, Wave::Sine); add((f * 0.78, f * 0.77), t + 0.15, 0.02, 0.16, v, pan, Wave::Sine); } }
+            // A trill.
+            1 => { let f = r.range(3800.0, 5200.0); for i in 0..7 + r.below(7) { add((f * 1.12, f * 0.9), i as f32 * 0.062, 0.006, 0.05, v * 0.8, pan, Wave::Sine); } }
+            // A blackbird thinks aloud.
+            2 | 3 => { let mut t = 0.0; for _ in 0..4 + r.below(4) { let f = r.range(1700.0, 3000.0); let l = r.range(0.09, 0.24); add((f, f * r.range(0.8, 1.3)), t, 0.02, l, v * 1.15, pan, Wave::Sine); t += l * r.range(0.9, 1.5); } }
+            // A cuckoo in the far wood.
+            _ => for i in 0..2 + r.below(3) { let t = i as f32 * 1.35; add((700.0, 690.0), t, 0.03, 0.24, v * 0.9, pan, Wave::Sine); add((556.0, 548.0), t + 0.42, 0.03, 0.38, v * 0.9, pan, Wave::Sine); },
         }
     }
 
@@ -231,24 +295,43 @@ impl Audio {
             self.wait -= len;
             self.squish -= len;
             if self.wait <= 0.0 { self.compose(); }
+            self.around(len);
+            let goal = match self.air { Air::Meadow => [1.0, 1.0, 0.0], Air::MeadowNight => [0.55, 0.9, 1.0], Air::Workshop => [0.22, 0.0, 0.0], Air::WorkshopNight => [0.16, 0.0, 0.22] };
+            for (n, g) in self.near.iter_mut().zip(goal) { *n += (g - *n) * (len * 1.2).min(1.0); }
+            self.beat = (self.beat + len) % 7200.0;
+            let t = self.beat;
+            // Gusts, and small waves at the shore.
+            let gust = 0.55 + 0.28 * sine(t * 0.071) + 0.17 * sine(t * 0.187 + 0.4);
+            let wave = 0.5 + 0.5 * sine(t * 0.16);
+            // Two crickets which are not quite in step.
+            let chirp = [(1.9f32, 0.0f32), (2.3, 0.35)].map(|(v, o)| { let k = (t * v + o).fract(); if k < 0.55 { (sine(k * 5.45) * 0.5 + 0.5) * (k * 12.0).min(1.0) } else { 0.0 } });
             self.notes.retain(|n| n.at < n.len * 1.02 + 0.02);
             for f in block.chunks_exact_mut(2) {
                 self.gain += (self.music - self.gain) * dt * 3.0;
-                self.fire_now += (self.fire - self.fire_now) * dt * 2.0;
                 let (mut l, mut r, mut wet) = (0.0f32, 0.0f32, 0.0f32);
                 for n in &mut self.notes {
                     n.at += dt;
                     if n.at < 0.0 { continue }
                     let k = (n.at / n.len).min(1.0);
-                    let f = n.f0 + (n.f1 - n.f0) * k;
+                    let mut f = n.f0 + (n.f1 - n.f0) * k;
+                    if n.wave == Wave::Pad { f *= 1.0 + 0.0022 * sine(n.at * 0.31 + n.pan); }
+                    if n.wave == Wave::Voice { f *= 1.0 + 0.45 * sine((k.sqrt() * 0.5).min(0.499)); }
                     n.phase += f * dt;
+                    // All overtones fit, so nothing jumps, and the pitch stays exact.
+                    if n.phase >= 500.0 { n.phase -= 500.0; }
                     let p = n.phase;
                     let up = (n.at / n.attack).min(1.0);
                     let fall = 1.0 - k;
                     let v = match n.wave {
                         Wave::Mallet => { let e = fall * fall * fall; (sine(p) + 0.35 * sine(p * 3.93) * e * e + 0.12 * sine(p * 9.2) * e * e * e) * e }
                         Wave::Kalimba => { let e = fall * fall; (sine(p) + 0.25 * sine(p * 2.0) * e + 0.10 * sine(p * 5.4) * e * e * e) * e }
-                        Wave::Pad => { let w = 1.0 + 0.0025 * sine(n.at * 0.21); (sine(p * w) + 0.4 * sine(p * 1.004 + 0.3) + 0.2 * sine(p * 2.002)) * (fall * 3.0).min(1.0) }
+                        Wave::Pad => { let e = (fall * 2.2).min(1.0); (sine(p) + 0.6 * sine(p * 1.004 + 0.3) + 0.16 * sine(p * 2.002) + 0.05 * sine(p * 3.0)) * e * e }
+                        Wave::Felt => { let e = (-3.6 * k).exp() * (fall * 5.0).min(1.0); (sine(p) + 0.32 * sine(p * 2.0) * e + 0.10 * sine(p * 3.002) * e * e + 0.05 * sine(p * 4.01) * e * e) * e }
+                        Wave::Voice => {
+                            // From "ee" over "a" to "ow".
+                            let open = 2300.0 - 1700.0 * k;
+                            (1..=7).map(|h| { let d = (h as f32 * f - open) / 650.0; sine(p * h as f32) * ((-d * d).exp() + 0.35 / h as f32) }).sum::<f32>() * (fall * 3.0).min(1.0)
+                        }
                         Wave::Bass => (sine(p) + 0.28 * sine(p * 2.0) * fall + 0.1 * sine(p * 3.0) * fall * fall) * fall.sqrt() * (fall * 6.0).min(1.0),
                         Wave::Sine => sine(p) * fall * fall,
                         Wave::Squash => { let m = 1.0 + 0.9 * sine(p * 0.5) * fall; sine(p + 0.22 * m * sine(p * 2.0)) * fall * fall }
@@ -262,21 +345,25 @@ impl Audio {
                     } * up * n.vol * if n.music { self.gain } else { self.sound };
                     l += v * (1.0 - n.pan * 0.7);
                     r += v * (1.0 + n.pan * 0.7);
-                    wet += v * if n.music { 0.32 } else { 0.22 };
+                    wet += v * if n.music { if matches!(n.wave, Wave::Bass) { 0.05 } else { 0.55 } } else { 0.22 };
                 }
-                if self.fire_now > 0.002 {
-                    // Rumble and crackling of the kiln.
-                    let x = self.rng.unit() * 2.0 - 1.0;
-                    self.low[2] += (x - self.low[2]) * 0.02;
-                    self.low[3] += (self.low[2] - self.low[3]) * 0.05;
-                    let v = (self.low[2] - self.low[3]) * 2.2 * self.fire_now * self.sound;
-                    l += v;
-                    r += v;
-                    if self.rng.chance(dt * 9.0 * self.fire_now) && self.notes.len() < 60 {
-                        let f = self.rng.range(1800.0, 5200.0);
-                        let (vol, pan) = (self.rng.range(0.08, 0.35), self.rng.range(-0.6, 0.6));
-                        self.notes.push(Note { wave: Wave::Noise, f0: f, f1: f * 0.5, at: 0.0, attack: 0.0008, len: 0.02, vol, pan, phase: 0.0, low: 0.0, band: 0.0, music: false });
-                    }
+                let x = self.rng.unit() * 2.0 - 1.0;
+                if self.near[0] > 0.002 {
+                    self.low[2] += (x - self.low[2]) * (0.035 + 0.05 * gust);
+                    self.low[3] += (self.low[2] - self.low[3]) * 0.03;
+                    self.low[4] += (self.low[2] - self.low[3] - self.low[4]) * 0.12;
+                    self.low[5] += (x - self.low[5]) * 0.25;
+                    let v = (self.low[4] * 0.16 * gust + (self.low[5] - self.low[2]) * 0.0045 * gust * gust) * self.near[0] * self.sound;
+                    let w = (self.low[3] * 0.10 + self.low[4] * 0.05) * wave * wave * self.near[1] * self.sound;
+                    l += v * 1.1 + w * 0.7;
+                    r += v * 0.8 + w * 1.2;
+                }
+                if self.near[2] > 0.002 {
+                    self.low[6] = (self.low[6] + 4180.0 * dt).fract();
+                    self.low[7] = (self.low[7] + 4610.0 * dt).fract();
+                    let k = 0.010 * self.near[2] * self.sound;
+                    l += sine(self.low[6]) * chirp[0] * k;
+                    r += sine(self.low[7]) * chirp[1] * k * 0.8;
                 }
                 let mut side = [0.0; 2];
                 for c in 0..2 {
@@ -284,7 +371,7 @@ impl Audio {
                     for e in &mut self.passes[c] { w = e.pass(w); }
                     side[c] = w;
                 }
-                let mix = [l + side[0] * 0.9, r + side[1] * 0.9];
+                let mix = [l + side[0] * 0.8, r + side[1] * 0.8];
                 for c in 0..2 {
                     // Rounds off the highest tones like clay would.
                     self.low[c] += (mix[c] - self.low[c]) * 0.6;
@@ -303,10 +390,10 @@ mod tests {
     #[test]
     fn plays_without_clipping() {
         let mut a = Audio::new(32_000);
-        a.set(1.0, 1.0, 1.0);
+        a.set(1.0, 1.0, Air::MeadowNight);
         let mut out = vec![0i16; 32_000 * 2 * 20];
         for (i, c) in out.chunks_mut(3200).enumerate() {
-            if i % 8 == 0 { a.cue([Cue::Win, Cue::Gavel, Cue::Hello, Cue::Pop][i / 8 % 4]); }
+            if i % 8 == 0 { a.cue([Cue::Win, Cue::Gavel, Cue::Hello, Cue::Pop, Cue::Tick(1.0), Cue::Meow, Cue::Bell][i / 8 % 7]); }
             a.fill(c);
         }
         let loud = out.iter().map(|v| v.unsigned_abs()).max().unwrap();

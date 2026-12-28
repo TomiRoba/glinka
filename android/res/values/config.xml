@@ -6,11 +6,11 @@
     <string name="update_url" translatable="false">https://github.com/TomiRoba/glinka/releases/latest/download/update.json</string>
     <!-- Only turned on by the update-url option of build_apk.py. -->
     <bool name="insecure_updates">false</bool>
-    <color name="icon_back">#FFF2D49E</color>
-    <color name="icon_back_dark">#FF1F3330</color>
+    <color name="icon_back">#FFEAD9C0</color>
+    <color name="icon_back_dark">#FF2A231D</color>
     <!-- Shown until the first picture, `start` of the themes in core/src/ui.rs. -->
-    <color name="start">#FFEAD9BF</color>
-    <color name="start_night">#FF1C2826</color>
+    <color name="start">#FFEFE8DD</color>
+    <color name="start_night">#FF171412</color>
     <style name="Base" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/start</item>
         <item name="android:statusBarColor">@android:color/transparent</item>

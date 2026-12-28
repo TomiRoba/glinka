@@ -1,12 +1,12 @@
 //! The clay: what a vase is and the mesh made from it.
 
-use crate::paint::Coat;
+use crate::paint::{Carve, Coat};
 use crate::rng::Rng;
 use glam::{vec3, Vec3};
 use std::f32::consts::{PI, TAU};
 
-pub const RINGS: usize = 56;
-pub const SIDES: usize = 72;
+pub const RINGS: usize = 80;
+pub const SIDES: usize = 96;
 pub const MIN_R: f32 = 0.022;
 pub const MAX_R: f32 = 0.255;
 pub const MIN_H: f32 = 0.2;
@@ -38,6 +38,8 @@ pub struct Vase {
     pub handle_size: f32,
     /// Dents made by hand, RINGS x SIDES, or empty.
     pub dents: Vec<f32>,
+    /// Bands of relief.
+    pub carve: Vec<Carve>,
     pub coat: Coat,
 }
 
@@ -74,6 +76,27 @@ fn curve(k: &[f32], t: f32) -> f32 {
     0.5 * (2.0 * b + (c - a) * f + (2.0 * a - 5.0 * b + 4.0 * c - d) * f * f + (3.0 * b - a - 3.0 * c + d) * f * f * f)
 }
 
+/// Outlines to begin with: radii at even heights, and the height.
+pub const FORMS: [&[f32]; 16] = [
+    &[0.09, 0.17, 0.21, 0.17, 0.10, 0.07, 0.10],
+    &[0.10, 0.13, 0.17, 0.20, 0.18, 0.09, 0.08],
+    &[0.08, 0.10, 0.12, 0.14, 0.15, 0.16, 0.17],
+    &[0.13, 0.20, 0.22, 0.18, 0.07, 0.05, 0.07],
+    &[0.11, 0.13, 0.12, 0.10, 0.11, 0.14, 0.19],
+    &[0.07, 0.15, 0.23, 0.23, 0.17, 0.14, 0.15],
+    &[0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12],
+    &[0.14, 0.17, 0.11, 0.08, 0.13, 0.16, 0.10],
+    &[0.10, 0.06, 0.09, 0.17, 0.20, 0.18, 0.13],
+    &[0.17, 0.21, 0.16, 0.11, 0.08, 0.07, 0.11],
+    &[0.06, 0.08, 0.13, 0.19, 0.225, 0.20, 0.09, 0.075, 0.075, 0.11],
+    &[0.10, 0.20, 0.235, 0.235, 0.20, 0.12, 0.09],
+    &[0.09, 0.05, 0.045, 0.06, 0.15, 0.20, 0.215, 0.22],
+    &[0.13, 0.19, 0.20, 0.15, 0.06, 0.045, 0.042, 0.042, 0.045, 0.07],
+    &[0.09, 0.14, 0.165, 0.14, 0.10, 0.135, 0.155, 0.12, 0.07, 0.09],
+    &[0.08, 0.13, 0.16, 0.15, 0.12, 0.105, 0.115, 0.15, 0.20],
+];
+pub const TALL: [f32; 16] = [0.48, 0.52, 0.42, 0.52, 0.46, 0.40, 0.46, 0.50, 0.50, 0.50, 0.60, 0.42, 0.50, 0.62, 0.56, 0.50];
+
 impl Default for Vase {
     fn default() -> Self {
         Vase::lump()
@@ -88,25 +111,13 @@ impl Vase {
             let v = i as f32 / (RINGS - 1) as f32;
             *r = 0.128 + 0.012 * (v * PI).sin() - 0.012 * v;
         }
-        Vase { r, height: 0.32, sides: 0, facet: 0.0, twist: 0.0, parts: [0; 4], band_at: 0.6, handle_size: 0.5, dents: Vec::new(), coat: Coat::default() }
+        Vase { r, height: 0.32, sides: 0, facet: 0.0, twist: 0.0, parts: [0; 4], band_at: 0.6, handle_size: 0.5, dents: Vec::new(), carve: Vec::new(), coat: Coat::default() }
     }
 
     /// Something a customer could want. Uses only parts which are owned.
-    pub fn random(rng: &mut Rng, parts: &[Vec<u8>; 4], level: u32) -> Vase {
-        const SHAPES: [&[f32]; 10] = [
-            &[0.09, 0.17, 0.21, 0.17, 0.10, 0.07, 0.10],
-            &[0.10, 0.13, 0.17, 0.20, 0.18, 0.09, 0.08],
-            &[0.08, 0.10, 0.12, 0.14, 0.15, 0.16, 0.17],
-            &[0.13, 0.20, 0.22, 0.18, 0.07, 0.05, 0.07],
-            &[0.11, 0.13, 0.12, 0.10, 0.11, 0.14, 0.19],
-            &[0.07, 0.15, 0.23, 0.23, 0.17, 0.14, 0.15],
-            &[0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12],
-            &[0.14, 0.17, 0.11, 0.08, 0.13, 0.16, 0.10],
-            &[0.10, 0.06, 0.09, 0.17, 0.20, 0.18, 0.13],
-            &[0.17, 0.21, 0.16, 0.11, 0.08, 0.07, 0.11],
-        ];
+    pub fn random(rng: &mut Rng, parts: &[Vec<u8>; 4], reliefs: &[u8], level: u32) -> Vase {
         let mut v = Vase::lump();
-        let keys: Vec<f32> = rng.pick(&SHAPES).iter().map(|k| (k * rng.range(0.86, 1.14)).clamp(0.05, 0.235)).collect();
+        let keys: Vec<f32> = rng.pick(&FORMS).iter().map(|k| (k * rng.range(0.86, 1.14)).clamp(0.05, 0.235)).collect();
         for i in 0..RINGS {
             v.r[i] = curve(&keys, i as f32 / (RINGS - 1) as f32).clamp(MIN_R, MAX_R);
         }
@@ -122,7 +133,24 @@ impl Vase {
             }
         }
         v.band_at = rng.range(0.3, 0.8);
+        if level > 0 && !reliefs.is_empty() && rng.chance(0.45) {
+            let kind = rng.pick(reliefs);
+            v.carve.push(Carve { kind, at: rng.pick(&[0.2, 0.3, 0.5, 0.75]), width: rng.range(0.2, 0.36), count: rng.pick(&[12, 16, 20, 24]), depth: rng.pick(&[-0.7, 0.7]) });
+        }
         v
+    }
+
+    /// Radius at a height from 0 to 1.
+    pub fn wide(&self, v: f32) -> f32 {
+        let x = v.clamp(0.0, 1.0) * (RINGS - 1) as f32;
+        let i = (x as usize).min(RINGS - 2);
+        self.r[i] + (self.r[i + 1] - self.r[i]) * (x - i as f32)
+    }
+    /// Takes one of the ready outlines.
+    pub fn form(&mut self, k: usize) {
+        for i in 0..RINGS { self.r[i] = curve(FORMS[k % FORMS.len()], i as f32 / (RINGS - 1) as f32).clamp(MIN_R, MAX_R); }
+        self.height = TALL[k % TALL.len()];
+        self.dents.clear();
     }
 
     fn outline(&self, a: f32, v: f32) -> f32 {
@@ -207,7 +235,7 @@ impl Vase {
             for j in 0..=SIDES { let a = angle(j); push(&mut g, self.radius(RINGS - 1, a) - WALL * k, y0 + self.height + h + self.lift(a, 1.0), 0.998, a, j, ao); }
         }
         let neck = self.r.iter().skip(RINGS / 2).fold(1.0f32, |a, b| a.min(*b));
-        const INNER: usize = 28;
+        const INNER: usize = 32;
         let level = |i: usize| 1.0 - (i.min(INNER - 1) as f32 / (INNER - 1) as f32).powf(1.3) * 0.96;
         for i in 0..INNER {
             let v = level(i);
@@ -244,20 +272,21 @@ impl Vase {
             let (dir, side) = (vec3(a.sin(), 0.0, a.cos()), vec3(a.cos(), 0.0, -a.sin()));
             let (lo, hi) = (self.point(v0, a, -0.006), self.point(v1, a, -0.006));
             let n = 26;
+            // Leaves the wall straight outwards and bows back to it.
+            let far = reach * size * 1.33;
+            let up = hi.y - lo.y;
+            let (p, q) = match kind {
+                // Curls outward at the top like the neck of a swan.
+                4 => (lo + dir * far * 0.55 + Vec3::Y * up * 0.10, hi + dir * far * 1.55 + Vec3::Y * 0.075 * size),
+                1 => (lo + dir * far + Vec3::Y * up * 0.05, hi + dir * far + Vec3::Y * 0.030 * size),
+                _ => (lo + dir * far - Vec3::Y * up * 0.05, hi + dir * far + Vec3::Y * up * 0.08),
+            };
             let way: Vec<Vec3> = (0..=n).map(|i| {
                 let t = i as f32 / n as f32;
-                let base = lo.lerp(hi, t);
-                let mut out = reach * size * (t * PI).sin().powf(0.6);
-                let mut y = 0.0;
-                if kind == 4 {
-                    // Curls outward at the top like the neck of a swan.
-                    out *= 0.55 + 0.75 * t;
-                    y = 0.05 * size * (t * PI).sin() * t;
-                }
-                if kind == 1 { y = 0.02 * size * (t * PI).sin(); }
-                base + dir * out + Vec3::Y * y
+                let u = 1.0 - t;
+                lo * u * u * u + p * 3.0 * u * u * t + q * 3.0 * u * t * t + hi * t * t * t
             }).collect();
-            tube(m, &way, side, |t| thick * (0.8 + 0.2 * size) * (1.0 + 0.5 * (2.0 * t - 1.0).powi(4)), 10);
+            tube(m, &way, side, |t| thick * (0.8 + 0.2 * size) * (1.0 + 0.5 * (2.0 * t - 1.0).powi(4)), 14);
             // Where it was pressed onto the wall.
             for (q, k) in [(way[0], 1.5), (way[n], 1.4)] { ball(m, q + dir * 0.002, thick * k * (0.8 + 0.2 * size), 1.0); }
             if kind == 4 { ball(m, way[n * 4 / 5] + dir * 0.012 + Vec3::Y * 0.012, 0.014 * size, 1.0); }
@@ -397,6 +426,7 @@ impl Vase {
         if self.sides > 2 { e += 0.25 * self.facet.abs() + 0.4 * self.twist.abs(); }
         e += self.parts.iter().filter(|p| **p > 0).count() as f32 * 0.22;
         if !self.dents.is_empty() { e += 0.15; }
+        e += (self.carve.len() as f32 * 0.25).min(0.9);
         e + self.coat.effort()
     }
 }
@@ -437,6 +467,26 @@ impl Grid {
     }
 }
 
+/// The turning head of the wheel, its top at zero.
+pub fn wheel(m: &mut Mesh) {
+    let mut rings = vec![(0.08, -0.034), (0.297, -0.034), (0.306, -0.031), (0.310, -0.024), (0.310, -0.008), (0.307, -0.002), (0.301, 0.0)];
+    let edge = rings.len() - 1;
+    rings.extend((1..=14).map(|k| (0.301 * (1.0 - k as f32 / 14.0), 0.0)));
+    let (n, all) = (72, rings.len());
+    let mut g = Grid { cols: n + 1, p: Vec::new(), uv: Vec::new(), ao: Vec::new() };
+    for (k, (r, y)) in rings.iter().enumerate() {
+        for i in 0..=n {
+            let a = TAU * (i % n) as f32 / n as f32;
+            g.p.push(vec3(r * a.sin(), *y, r * a.cos()));
+            // The upper half of the picture is the top, from the edge to the middle.
+            g.uv.push([i as f32 / n as f32, if k < edge { 0.5 * k as f32 / edge as f32 } else { 0.5 + 0.5 * (k - edge) as f32 / (all - 1 - edge) as f32 }]);
+            g.ao.push(if k < 2 { 0.4 } else if k < edge { 0.8 } else { 1.0 });
+        }
+    }
+    g.finish(m);
+    m.parts = m.i.len();
+}
+
 fn tube(m: &mut Mesh, way: &[Vec3], side: Vec3, r: impl Fn(f32) -> f32, n: usize) {
     let mut g = Grid { cols: n + 1, p: Vec::new(), uv: Vec::new(), ao: Vec::new() };
     let l = way.len();
@@ -456,7 +506,7 @@ fn tube(m: &mut Mesh, way: &[Vec3], side: Vec3, r: impl Fn(f32) -> f32, n: usize
 }
 
 fn ball(m: &mut Mesh, c: Vec3, r: f32, long: f32) {
-    let (n, h) = (8, 5);
+    let (n, h) = (12, 7);
     let mut g = Grid { cols: n + 1, p: Vec::new(), uv: Vec::new(), ao: Vec::new() };
     let _ = long;
     for j in 0..=h {
@@ -493,14 +543,14 @@ mod tests {
     fn the_inside_never_shows_through() {
         let mut rng = Rng::new(9);
         for n in 0..60 {
-            let mut v = Vase::random(&mut rng, &[vec![0], vec![0], vec![0], vec![0]], 4);
+            let mut v = Vase::random(&mut rng, &[vec![0], vec![0], vec![0], vec![0]], &[], 4);
             for _ in 0..n % 5 { v.pull(rng.unit(), rng.range(-0.1, 0.1), 0.05); }
             let mut m = Mesh::default();
             v.mesh(&mut m);
             // Rows of the inside follow after the outside; compare every edge with the wall.
             let cols = SIDES + 1;
             let inside = 3 + RINGS + 2;
-            for i in 0..27 {
+            for i in 0..31 {
                 for j in (0..SIDES).step_by(7) {
                     let (a, b) = (m.v[(inside + i) * cols + j].p, m.v[(inside + i + 1) * cols + j].p);
                     for k in 0..=8 {

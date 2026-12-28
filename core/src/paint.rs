@@ -39,24 +39,51 @@ impl Hue {
     }
     /// How different two colours look, 0 to about 1.
     pub fn distance(self, o: Hue) -> f32 {
-        let lab = |c: [f32; 3]| {
-            let [r, g, b] = c.map(|v| v * v);
-            let l = 0.41 * r + 0.54 * g + 0.05 * b;
-            let m = 0.21 * r + 0.68 * g + 0.11 * b;
-            let s = 0.09 * r + 0.28 * g + 0.63 * b;
-            let [l, m, s] = [l, m, s].map(f32::cbrt);
-            [0.21 * l + 0.79 * m, 1.98 * l - 2.43 * m + 0.45 * s, 0.03 * l + 0.78 * m - 0.81 * s]
-        };
-        let (a, b) = (lab(self.rgb()), lab(o.rgb()));
-        ((a[0] - b[0]).powi(2) + 4.0 * (a[1] - b[1]).powi(2) + 4.0 * (a[2] - b[2]).powi(2)).sqrt()
+        difference(self.rgb(), o.rgb())
     }
 }
+
+pub fn difference(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let lab = |c: [f32; 3]| {
+        let [r, g, b] = c.map(|v| v * v);
+        let l = 0.41 * r + 0.54 * g + 0.05 * b;
+        let m = 0.21 * r + 0.68 * g + 0.11 * b;
+        let s = 0.09 * r + 0.28 * g + 0.63 * b;
+        let [l, m, s] = [l, m, s].map(f32::cbrt);
+        [0.21 * l + 0.79 * m, 1.98 * l - 2.43 * m + 0.45 * s, 0.03 * l + 0.78 * m - 0.81 * s]
+    };
+    let (a, b) = (lab(a), lab(b));
+    ((a[0] - b[0]).powi(2) + 4.0 * (a[1] - b[1]).powi(2) + 4.0 * (a[2] - b[2]).powi(2)).sqrt()
+    }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Layer {
     Band { pattern: u8, hue: Hue, at: f32, width: f32, count: u8 },
     /// Points around and up, 0 to 1. The first number of the points may leave that range.
-    Stroke { hue: Hue, size: f32, points: Vec<[f32; 2]> },
+    /// The line is drawn `times` times around the vase.
+    Stroke { hue: Hue, size: f32, times: u8, points: Vec<[f32; 2]> },
+    /// Plain colour between two heights, `soft` is how far it runs out.
+    Zone { hue: Hue, from: f32, to: f32, soft: f32 },
+    /// One of the pictures of `tattoo`: place around and up, width as a part of the height, turn, how many around.
+    Tattoo { kind: u8, hue: Hue, at: [f32; 2], size: f32, turn: f32, times: u8 },
+}
+
+impl Layer {
+    pub fn hue(&self) -> Hue {
+        match self { Layer::Band { hue, .. } | Layer::Stroke { hue, .. } | Layer::Zone { hue, .. } | Layer::Tattoo { hue, .. } => *hue }
+    }
+    /// Zones lie under everything else.
+    pub fn zone(&self) -> bool {
+        matches!(self, Layer::Zone { .. })
+    }
+}
+
+/// How much of a zone covers a height.
+fn zone_at(v: f32, from: f32, to: f32, soft: f32) -> f32 {
+    let w = 0.004 + soft * 0.16;
+    let k = |d: f32| { let t = (d / w * 0.5 + 0.5).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+    let low = if from <= 0.012 { 1.0 } else { k(v - from) };
+    low * if to >= 0.988 { 1.0 } else { k(to - v) }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -169,9 +196,99 @@ pub fn sample(pattern: u8, n: usize) -> Vec<u8> {
     }).collect()
 }
 
+/// A band of relief, pressed into the wet clay or raised from it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Carve { pub kind: u8, pub at: f32, pub width: f32, pub count: u8, /// Below zero goes inwards.
+    pub depth: f32 }
+
+pub const RELIEFS: usize = 16;
+pub const FREE_RELIEFS: usize = 4;
+
+/// Height of a relief, 0 to 1. Places as in `cover`.
+pub fn relief(kind: u8, x: f32, y: f32, tall: f32) -> f32 {
+    let c = x.rem_euclid(1.0) - 0.5;
+    let k = tall.min(1.0);
+    let round = |d: f32| (1.0 - d * d).max(0.0).sqrt();
+    let l = |x: f32, y: f32| (x * x + y * y).sqrt();
+    match kind {
+        // Flutes, straight and winding.
+        0 => round(c * 2.05),
+        1 => round(((x + y * 0.55).rem_euclid(1.0) - 0.5) * 2.05),
+        // Rings left by the fingers.
+        2 => round(((y * 1.6).rem_euclid(1.0) - 0.5) * 2.05),
+        // Hammered.
+        3 => {
+            let q = [x * 1.5, y * 1.5];
+            let (i, j) = (q[0].floor(), q[1].floor());
+            let mut d = 9.0f32;
+            for a in -1..=1 { for b in -1..=1 {
+                let (m, n) = (i + a as f32, j + b as f32);
+                let r = |s: f32| ((m * 127.1 + n * 311.7 + s).sin() * 43758.547).fract().abs();
+                d = d.min(l(m + 0.2 + 0.6 * r(0.0) - q[0], n + 0.2 + 0.6 * r(4.0) - q[1]));
+            } }
+            round((d / 0.78).min(1.0))
+        }
+        // Woven like a basket.
+        4 => { let (i, j) = ((x * 2.0).floor(), (y * 2.0).floor()); let (u, v) = ((x * 2.0).fract().abs(), (y * 2.0).rem_euclid(1.0)); let (u, v) = if (i + j).rem_euclid(2.0) < 1.0 { (u, v) } else { (v, u) }; round((v - 0.5) * 2.1) * (0.55 + 0.45 * round((u - 0.5) * 2.0)) }
+        // Scales.
+        5 => {
+            let row = 0.46;
+            let mut h = 0.0f32;
+            for r in 0..2 {
+                let j = (y / row).floor() + r as f32;
+                let u = (x + 0.5 * j.rem_euclid(2.0)).rem_euclid(1.0) - 0.5;
+                let v = y - j * row;
+                let d = l(u, v * 0.9 + 0.02) / 0.52;
+                if d < 1.0 && v <= row { h = h.max((0.35 + 0.65 * (-v / row + 1.0).clamp(0.0, 1.5) / 1.5) * (1.0 - d.powi(8))); }
+            }
+            h
+        }
+        // Quilted.
+        6 => { let (a, b) = ((x + y).rem_euclid(1.0) - 0.5, (x - y).rem_euclid(1.0) - 0.5); round(a * 2.02) * round(b * 2.02) }
+        // Petals of a lotus, two rows.
+        7 => {
+            let v = y / tall + 0.5;
+            let mut h = 0.0f32;
+            for r in 0..2 {
+                let u = (x + 0.5 * r as f32).rem_euclid(1.0) - 0.5;
+                let wide = 0.5 * (1.0 - (v / if r == 0 { 0.78 } else { 1.0 }).clamp(0.0, 1.0).powi(3)).sqrt();
+                let d = u.abs() / wide.max(0.01);
+                if d < 1.0 { h = h.max(if r == 0 { 0.55 } else { 0.2 } + 0.4 * round(d) - 0.25 * (1.0 - (u.abs() / 0.05).min(1.0))); }
+            }
+            h
+        }
+        // Beads in rows.
+        8 => { let j = (y * 2.0).floor(); round(l((x * 2.0 + 0.5 * j.rem_euclid(2.0)).rem_euclid(1.0) - 0.5, (y * 2.0).rem_euclid(1.0) - 0.5) / 0.46) }
+        // Rope.
+        9 => { let v = y / tall; round((v * 2.0).clamp(-1.0, 1.0)) * (0.45 + 0.55 * round(((x * 2.0 + v * 1.4).rem_euclid(1.0) - 0.5) * 2.0)) }
+        // Ripples.
+        10 => 0.5 + 0.5 * ((y * 2.2 + (x * TAU).sin() * 0.16) * TAU).cos(),
+        // Bricks.
+        11 => { let j = (y * 2.4).floor(); let u = (x + 0.5 * j.rem_euclid(2.0)).rem_euclid(1.0); let v = (y * 2.4).rem_euclid(1.0); (u.min(1.0 - u).min(v.min(1.0 - v) * 0.42) / 0.07).min(1.0) }
+        // The patterns which look good in clay.
+        _ => { let p = [8u8, 10, 11, 15][kind as usize % 4]; cover(p, x, y, tall, 0.16 * k) }
+    }
+}
+
+/// Picture of a relief for buttons: lit from the upper left.
+pub fn relief_sample(kind: u8, n: usize) -> Vec<u8> {
+    let reps = if matches!(kind, 0 | 1) { 4.0 } else if matches!(kind, 7 | 9) { 3.0 } else { 2.2 };
+    let tall = if kind == 9 { 1.2 } else { reps * 0.92 };
+    let h = |x: f32, y: f32| relief(kind, x * reps, (0.5 - y) * reps, tall);
+    (0..n * n).map(|i| {
+        let (x, y, e) = ((i % n) as f32 / n as f32, (i / n) as f32 / n as f32, 1.0 / n as f32);
+        let d = (h(x + e, y) - h(x - e, y)) * 0.7 + (h(x, y + e) - h(x, y - e)) * 0.7;
+        ((0.42 + 0.30 * (h(x, y) - 0.5) + d * 1.1 / (reps * e * 9.0).max(0.3)).clamp(0.06, 1.0) * 255.0) as u8
+    }).collect()
+}
+
 pub struct Canvas {
     /// RGBA, the last says how much glaze covers the clay.
     pub px: Vec<u8>,
+    /// Relief of the wall: slope around and up, depth, and edges.
+    pub carved: Vec<u8>,
+    pub fresh: bool,
+    flat: bool,
     /// Rows to send to the graphics card.
     pub dirty: Option<(usize, usize)>,
     /// Width of the vase divided by its height at each row, for round dots.
@@ -180,7 +297,7 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new() -> Canvas {
-        Canvas { px: vec![0; SIZE * SIZE * 4], dirty: Some((0, SIZE)), round: vec![1.0; SIZE] }
+        Canvas { px: vec![0; SIZE * SIZE * 4], carved: vec![128, 128, 0, 0].repeat(SIZE * SIZE), fresh: true, flat: true, dirty: Some((0, SIZE)), round: vec![1.0; SIZE] }
     }
 
     fn touch(&mut self, a: usize, b: usize) {
@@ -202,6 +319,8 @@ impl Canvas {
         let row = |v: f32| (v.clamp(0.0, 1.0) * SIZE as f32) as usize;
         match l {
             Layer::Band { at, width, .. } => (row(at - width * 0.5 - 0.01), row(at + width * 0.5 + 0.02)),
+            Layer::Zone { from, to, soft, .. } => (row(from - soft * 0.2 - 0.01), row(to + soft * 0.2 + 0.02)),
+            Layer::Tattoo { at, size, .. } => (row(at[1] - size * 0.75), row(at[1] + size * 0.75 + 0.01)),
             Layer::Stroke { size, points, .. } => {
                 let (a, b) = points.iter().fold((1.0f32, 0.0f32), |r, p| (r.0.min(p[1]), r.1.max(p[1])));
                 (row(a - size - 0.01), row(b + size + 0.02))
@@ -223,7 +342,7 @@ impl Canvas {
             }.map(|v| (v * 255.0) as u8);
             self.px[y * SIZE * 4..(y + 1) * SIZE * 4].chunks_exact_mut(4).for_each(|q| q.copy_from_slice(&p));
         }
-        for l in &c.layers {
+        for l in c.layers.iter().filter(|l| l.zone()).chain(c.layers.iter().filter(|l| !l.zone())) {
             let (a, b) = Canvas::span(l);
             let (a, b) = (a.max(y0), b.min(y1));
             if a >= b { continue }
@@ -244,10 +363,39 @@ impl Canvas {
                         }
                     }
                 }
-                Layer::Stroke { hue, size, points } => {
+                Layer::Stroke { hue, size, times, points } => {
                     let rgb = hue.rgb();
-                    if points.len() == 1 { self.line(rgb, *size, points[0], points[0], a, b); }
-                    for w in points.windows(2) { self.line(rgb, *size, w[0], w[1], a, b); }
+                    for k in 0..*times {
+                        let turn = |p: [f32; 2]| [p[0] + k as f32 / *times as f32, p[1]];
+                        if points.len() == 1 { self.line(rgb, *size, turn(points[0]), turn(points[0]), a, b); }
+                        for w in points.windows(2) { self.line(rgb, *size, turn(w[0]), turn(w[1]), a, b); }
+                    }
+                }
+                Layer::Zone { hue, from, to, soft } => {
+                    let rgb = hue.rgb();
+                    // The lowest rows also colour the inside, which is the end of the rim.
+                    for y in a..b {
+                        let k = zone_at(if y < 5 { if *from <= 0.012 { 0.0 } else { continue } } else { (y as f32 / SIZE as f32 - 0.014) / 0.986 }, *from, *to, *soft);
+                        for x in 0..SIZE { blend(&mut self.px[(y * SIZE + x) * 4..][..4], rgb, k); }
+                    }
+                }
+                Layer::Tattoo { kind, hue, at, size, turn, times } => {
+                    let rgb = hue.rgb();
+                    let p = crate::tattoo::picture(*kind);
+                    let (co, si) = (turn.cos(), turn.sin());
+                    for y in a.max(5)..b {
+                        let v = ((y as f32 / SIZE as f32 - 0.014) / 0.986 - at[1]) / size;
+                        let wide = self.round[y] / size;
+                        let reach = (0.75 / wide * SIZE as f32).ceil() as i32;
+                        for n in 0..*times {
+                            let mid = (at[0] + n as f32 / *times as f32).rem_euclid(1.0) * SIZE as f32;
+                            for x in mid as i32 - reach.min(SIZE as i32 / 2)..mid as i32 + reach.min(SIZE as i32 / 2) {
+                                let u = (x as f32 + 0.5 - mid) / SIZE as f32 * wide;
+                                let k = crate::tattoo::at(p, u * co + v * si + 0.5, 0.5 - (v * co - u * si));
+                                if k > 0.003 { blend(&mut self.px[(y * SIZE + x.rem_euclid(SIZE as i32) as usize) * 4..][..4], rgb, k); }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -257,6 +405,43 @@ impl Canvas {
     /// Adds the newest piece of a stroke without drawing the rest again.
     pub fn extend(&mut self, hue: Hue, size: f32, a: [f32; 2], b: [f32; 2]) {
         self.line(hue.rgb(), size, a, b, 0, SIZE);
+    }
+
+    /// Works out the light on carved lines and rows of beads.
+    pub fn carve(&mut self, list: &[Carve]) {
+        if list.is_empty() && self.flat { return }
+        self.flat = list.is_empty();
+        self.fresh = true;
+        self.carved.chunks_exact_mut(4).for_each(|q| q.copy_from_slice(&[128, 128, 0, 0]));
+        if list.is_empty() { return }
+        let s = SIZE as f32;
+        let mut h = vec![0.0f32; SIZE * SIZE];
+        for c in list {
+            let n = c.count.max(1) as f32;
+            let (a, b) = (((c.at - c.width * 0.5) * s) as i32 - 2, ((c.at + c.width * 0.5) * s) as i32 + 10);
+            let unit = self.round[(c.at * s).clamp(0.0, s - 1.0) as usize] / n;
+            for y in a.max(5) as usize..(b.max(5) as usize).min(SIZE) {
+                let v = (y as f32 / s - 0.014) / 0.986 - c.at;
+                // Runs out softly at both ends.
+                let end = ((c.width * 0.5 - v.abs()) / (0.02 + 0.05 * c.width)).clamp(0.0, 1.0);
+                if end <= 0.0 { continue }
+                for x in 0..SIZE {
+                    h[y * SIZE + x] += c.depth * 0.0075 * end * relief(c.kind, x as f32 / s * n, v / unit, c.width / unit);
+                }
+            }
+        }
+        for y in 1..SIZE - 1 {
+            let (dx, dy) = (self.round[y] / s * 0.5, 0.5 / s);
+            for x in 0..SIZE {
+                let at = |x: usize, y: usize| h[y * SIZE + x % SIZE];
+                let (l, r, d, u) = (at(x + SIZE - 1, y), at(x + 1, y), at(x, y - 1), at(x, y + 1));
+                // Slopes of a vase half a metre high.
+                let slope = |a: f32, b: f32, w: f32| (128.0 + ((a - b) / (w * 4.0 * 0.45) * 0.75).clamp(-1.0, 1.0) * 127.0) as u8;
+                let near = (at(x + SIZE - 5, y) + at(x + 5, y) + at(x, y.saturating_sub(5)) + at(x, (y + 5).min(SIZE - 1))) * 0.25;
+                let deep = ((near - at(x, y)) / 0.0035).clamp(-1.0, 1.0);
+                self.carved[(y * SIZE + x) * 4..][..4].copy_from_slice(&[slope(l, r, dx), slope(d, u, dy), (deep.max(0.0) * 255.0) as u8, ((-deep).max(0.0) * 255.0) as u8]);
+            }
+        }
     }
 
     fn line(&mut self, rgb: [f32; 3], size: f32, a: [f32; 2], b: [f32; 2], y0: usize, y1: usize) {
@@ -299,7 +484,7 @@ fn blend(q: &mut [u8], rgb: [f32; 3], a: f32) {
 
 impl Coat {
     /// Colours only from what is owned.
-    pub fn random(rng: &mut Rng, pigments: &[u8], patterns: &[u8], finishes: &[u8], level: u32) -> Coat {
+    pub fn random(rng: &mut Rng, pigments: &[u8], patterns: &[u8], finishes: &[u8], tattoos: &[u8], level: u32) -> Coat {
         let base = Hue::new(rng.pick(pigments));
         let mut c = Coat { base: Some(base), finish: rng.pick(finishes), ..Coat::default() };
         let other = |rng: &mut Rng, from: Hue| {
@@ -310,11 +495,38 @@ impl Coat {
         if level > 2 && rng.chance(0.25) { c.fade = Some(other(rng, base)); }
         let n = if level == 0 { 1 } else { 1 + rng.below(2 + (level > 3) as usize) };
         let mut at = rng.range(0.22, 0.4);
+        if level > 0 && rng.chance(0.45) {
+            // A part of its own colour: the foot, the neck or a belt.
+            let (from, to) = rng.pick(&[(0.0, 0.22), (0.0, 0.34), (0.78, 1.0), (0.66, 1.0), (0.42, 0.62)]);
+            c.layers.push(Layer::Zone { hue: other(rng, base), from, to, soft: rng.pick(&[0.0, 0.0, 0.5]) });
+        }
         for _ in 0..n {
             let pattern = rng.pick(patterns);
             let width = if pattern < 2 { rng.range(0.05, 0.12) } else { rng.range(0.10, 0.2) };
             c.layers.push(Layer::Band { pattern, hue: other(rng, base), at, width, count: rng.pick(&[8, 10, 12, 16]) });
             at += rng.range(0.2, 0.3);
+        }
+        if level > 1 && !tattoos.is_empty() && rng.chance(0.4) {
+            c.layers.retain(|l| !matches!(l, Layer::Band { at, .. } if (0.36..0.72).contains(at)));
+            c.layers.push(Layer::Tattoo { kind: rng.pick(tattoos), hue: other(rng, base), at: [rng.unit(), 0.54], size: rng.range(0.26, 0.38), turn: 0.0, times: rng.pick(&[1, 2, 3, 4]) });
+        }
+        c
+    }
+
+    /// The plain colour at a height, with fade and zones, or none for bare clay.
+    pub fn tone(&self, v: f32) -> Option<[f32; 3]> {
+        let mix = |a: [f32; 3], b: [f32; 3], k: f32| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * k);
+        let mut c = self.base.map(Hue::rgb);
+        if let Some(f) = self.fade {
+            let t = ((0.75 - v) / 0.6).clamp(0.0, 1.0);
+            let k = t * t * (3.0 - 2.0 * t);
+            c = match c { Some(b) => Some(mix(b, f.rgb(), k)), None => (k > 0.5).then(|| f.rgb()) };
+        }
+        for l in &self.layers {
+            if let Layer::Zone { hue, from, to, soft } = l {
+                let k = zone_at(v, *from, *to, *soft);
+                c = match c { Some(b) => Some(mix(b, hue.rgb(), k)), None => (k > 0.5).then(|| hue.rgb()) };
+            }
         }
         c
     }
@@ -326,6 +538,8 @@ impl Coat {
         e += [0.0, 0.05, 0.15, 0.25, 0.2, 0.3, 0.4][self.finish as usize % FINISHES];
         let bands = self.layers.iter().filter(|l| matches!(l, Layer::Band { .. })).count();
         let points: usize = self.layers.iter().map(|l| if let Layer::Stroke { points, .. } = l { points.len() } else { 0 }).sum();
-        e + (bands as f32 * 0.22).min(0.9) + (points as f32 / 300.0).min(0.6)
+        let zones = self.layers.iter().filter(|l| l.zone()).count();
+        let tattoos = self.layers.iter().filter(|l| matches!(l, Layer::Tattoo { .. })).count();
+        e + (zones as f32 * 0.12).min(0.4) + (tattoos as f32 * 0.25).min(0.8) + (bands as f32 * 0.22).min(0.9) + (points as f32 / 300.0).min(0.6)
     }
 }

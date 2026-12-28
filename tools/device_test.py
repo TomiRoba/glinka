@@ -161,17 +161,16 @@ def play(d, _):
     d.shot("2-orders")
     tap(d.w / k / 2, 59, 5)
     d.shot("3-lesson")
-    # Pulls the clay wider, then into the kiln.
+    # Pulls the clay wider, then bakes it, which takes five seconds and a half.
     for up in (330, 400):
         shell(f"input swipe {d.w * .72:.0f} {d.h - up * k:.0f} {d.w * .82:.0f} {d.h - up * k:.0f} 500")
         time.sleep(1.5)
     d.shot("4-shaped")
-    tap(right - 60, 297, 14)
-    d.shot("5-kiln")
-    # The first vase waits in there until it is taken out.
-    tap(d.w / k / 2, 67, 8)
+    tap(right - 60, 297, 1)
+    d.shot("5-baking")
+    time.sleep(8)
     d.shot("6-baked")
-    tap(left + 140, 192, 3)
+    tap(left + 133, 179, 3)
     d.shot("7-colored")
     # The back button leads home and never loses the vase.
     shell("input keyevent 4")

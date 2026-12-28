@@ -1,18 +1,20 @@
 //! The game itself: which screen is shown, what a finger does there, and the
 //! way of a vase from a lump of clay to its new owner.
 
-use crate::audio::Cue;
+use crate::audio::{Air, Cue};
 use crate::draw::*;
 use crate::icons::Icon;
 use crate::lang::{Lang, LANGS};
 use crate::order::{self, price, Auction, Order, Score, Stage, MAX_ORDERS, PAUSE, PEOPLE};
-use crate::paint::{Hue, Layer, PATTERNS, PIGMENTS};
+use crate::life::Life;
+use crate::paint::{Carve, Hue, Layer, PATTERNS, PIGMENTS, RELIEFS};
 use crate::rng::Rng;
-use crate::room;
+use crate::room::{self, Place};
 use crate::save::{Save, Work};
 use crate::scene::{self, turn, Look, Model, Scene, View};
 use crate::ui::*;
-use crate::vase::{Vase, MAX_H, MIN_H, PARTS, RINGS};
+use crate::tattoo;
+use crate::vase::{self, Vase, MAX_H, MIN_H, PARTS, RINGS};
 pub use crate::ui::Touch;
 use glam::{vec3, Vec3};
 use glow::HasContext;
@@ -31,17 +33,19 @@ pub enum Sheet { None, Settings, Languages, Shop, Leave, Wish }
 pub enum Update { None, Checking, Latest, Loading(f32), Ready, Failed }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Tool { Wheel, Hand, Smooth, Form, Parts, Color, Pattern, Brush, Finish }
+enum Tool { Wheel, Hand, Smooth, Form, Carve, Parts, Color, Pattern, Tattoo, Brush, Finish }
 
-const SHAPING: [(Tool, Icon, &str); 5] = [(Tool::Wheel, Icon::Wheel, "wheel"), (Tool::Hand, Icon::Hand, "hand"), (Tool::Smooth, Icon::Smooth, "smooth"), (Tool::Form, Icon::Sliders, "form"), (Tool::Parts, Icon::Jug, "parts")];
-const PAINTING: [(Tool, Icon, &str); 4] = [(Tool::Color, Icon::Drop, "color"), (Tool::Pattern, Icon::Pattern, "pattern"), (Tool::Brush, Icon::Brush, "brush"), (Tool::Finish, Icon::Sparkle, "finish")];
+const SHAPING: [(Tool, Icon, &str); 6] = [(Tool::Wheel, Icon::Wheel, "wheel"), (Tool::Hand, Icon::Hand, "hand"), (Tool::Smooth, Icon::Smooth, "smooth"), (Tool::Form, Icon::Forms, "form"), (Tool::Carve, Icon::Carve, "carve"), (Tool::Parts, Icon::Jug, "parts")];
+const PAINTING: [(Tool, Icon, &str); 5] = [(Tool::Color, Icon::Drop, "color"), (Tool::Pattern, Icon::Pattern, "pattern"), (Tool::Tattoo, Icon::Tattoo, "tattoo"), (Tool::Brush, Icon::Brush, "brush"), (Tool::Finish, Icon::Sparkle, "finish")];
+/// Shelves of the shop.
+const SHELVES: [(Icon, &str); 6] = [(Icon::Drop, "color"), (Icon::Pattern, "pattern"), (Icon::Tattoo, "tattoo"), (Icon::Sparkle, "finish"), (Icon::Carve, "carve"), (Icon::Jug, "parts")];
 const FINISH: [&str; 7] = ["matte", "satin", "gloss", "crackle", "speckle", "pearl", "metal"];
 const PART: [&str; 4] = ["handles", "relief", "foot", "rim"];
 
 /// What the lessons show, in the order of the bits in the save.
-const LESSONS: [&str; 10] = ["l_wheel", "l_wish", "l_form", "l_kiln", "l_take", "l_color", "l_pattern", "l_spin", "l_give", "l_shop"];
+const LESSONS: [&str; 10] = ["l_wheel", "l_wish", "l_form", "l_kiln", "l_color", "l_zone", "l_pattern", "l_spin", "l_give", "l_shop"];
 
-struct Gfx { gl: Gl, scene: Scene, main: Model, wish: Model, card: Option<Target>, thumbs: Option<Target>, snap: Option<Target> }
+struct Gfx { gl: Gl, scene: Scene, life: Life, main: Model, wish: Model, card: Option<Target>, thumbs: Option<Target>, snap: Option<Target> }
 
 pub struct App {
     pub save: Save,
@@ -63,8 +67,10 @@ pub struct App {
     rewish: bool,
     angle: f32,
     spin: f32,
-    /// 0 on the table, 1 in the kiln.
-    travel: Spring,
+    recut: bool,
+    cut_wait: f32,
+    /// How high the vase is above the wheel.
+    lift: Spring,
     squash: Spring,
     camera: [Spring; 7],
     tool: Tool,
@@ -74,12 +80,21 @@ pub struct App {
     pull_out: bool,
     part: usize,
     layer_of_color: usize,
+    /// The layer or relief which is being changed.
     band: Option<usize>,
+    ready_forms: bool,
     hue: Hue,
     brush: f32,
-    /// Seconds in the kiln, or since it was opened.
+    /// How many times a line is drawn around the vase.
+    repeat: u8,
+    /// How far the background is out of focus.
+    soft: f32,
+    /// Seconds since the vase went to be baked, and turns of the clock.
     kiln: f32,
-    out: bool,
+    turns: f32,
+    hurry: f32,
+    /// Lets the cat come for a picture: whether it sits.
+    cat: Option<bool>,
     order_at: usize,
     auction: Option<Auction>,
     score: Option<(Score, u32, Order)>,
@@ -87,7 +102,8 @@ pub struct App {
     shop: usize,
     coins: f32,
     reveal: Option<([f32; 2], f32)>,
-    flip: Option<[f32; 2]>,
+    /// Where the theme or the place was changed, and whether it was the place.
+    flip: Option<([f32; 2], bool)>,
     open: Option<&'static str>,
     pub check: Option<bool>,
     pub update: Update,
@@ -102,7 +118,7 @@ pub struct App {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Hold { None, Turn, Pull(f32), Lift, Dent, Soothe, Band(usize, f32), Stroke }
+enum Hold { None, Turn, Pull(f32), Lift, Dent, Soothe, Band(usize, f32), Cut(usize, f32), Ink(usize, f32, f32), Zone(usize, u8, f32), Stroke }
 
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -127,14 +143,14 @@ impl App {
             save.orders.push(o);
             save.wait = PAUSE;
         }
-        // A vase cannot stay in the kiln forever.
-        if let Some(w) = &mut save.work { if w.stage == Stage::Bake { w.stage = Stage::Shape; } }
+        // Whoever leaves while it bakes finds it ready.
+        if let Some(w) = &mut save.work { if w.stage == Stage::Bake { w.stage = Stage::Paint; } }
         let coins = save.coins as f32;
         let mut a = App {
             stored: save.text(), save, ui, lang, gfx: None, size: (1, 1), rng, screen: Screen::Intro, sheet: Sheet::None, last_sheet: Sheet::None, since: 0.0,
-            shown: Vase::lump(), look: Look::DONE, remesh: true, repaint: true, rewish: true, angle: 0.4, spin: 0.35,
-            travel: Spring { x: 0.0, v: 0.0 }, squash: Spring { x: 0.0, v: 0.0 }, camera: [Spring { x: 0.0, v: 0.0 }; 7], tool: Tool::Wheel, hold: Hold::None, undo: Vec::new(),
-            size_of: 0.4, pull_out: true, part: 0, layer_of_color: 0, band: None, hue: Hue::new(2), brush: 0.3, kiln: 0.0, out: false, order_at: 0, auction: None, score: None, sold: None, shop: 0,
+            shown: Vase::lump(), look: Look::DONE, remesh: true, repaint: true, recut: true, cut_wait: 0.0, rewish: true, angle: 0.4, spin: 0.35,
+            lift: Spring { x: 0.0, v: 0.0 }, squash: Spring { x: 0.0, v: 0.0 }, camera: [Spring { x: 0.0, v: 0.0 }; 7], tool: Tool::Wheel, hold: Hold::None, undo: Vec::new(),
+            size_of: 0.4, pull_out: true, part: 0, layer_of_color: 0, band: None, ready_forms: true, hue: Hue::new(2), brush: 0.3, repeat: 1, soft: 1.0, kiln: 0.0, turns: 0.1, hurry: 1.0, cat: None, order_at: 0, auction: None, score: None, sold: None, shop: 0,
             coins, reveal: None, flip: None, open: None, check: None, update: Update::None, store: 0.0, slow: 0.0, frames: 0, scale: 1.0, paused: false, lesson_time: 0.0, worked: 0.0,
         };
         a.show_home();
@@ -148,10 +164,11 @@ impl App {
     pub fn attach(&mut self, gl: Gl) -> Result<(), String> {
         self.ui.attach(&gl)?;
         let mut scene = Scene::new(&gl)?;
+        scene.place = self.place();
         scene.prepare(&gl, self.save.dark);
         let (main, wish) = (Model::new(&gl), Model::new(&gl));
-        self.gfx = Some(Gfx { scene, main, wish, card: None, thumbs: None, snap: None, gl });
-        (self.remesh, self.repaint, self.rewish) = (true, true, true);
+        self.gfx = Some(Gfx { scene, life: Life::new(u64::from(self.rng.roll())), main, wish, card: None, thumbs: None, snap: None, gl });
+        (self.remesh, self.repaint, self.recut, self.rewish) = (true, true, true, true);
         Ok(())
     }
 
@@ -190,9 +207,12 @@ impl App {
         if asked { self.check = Some(false); }
         asked
     }
-    /// How loud the kiln burns.
-    pub fn fire(&self) -> f32 {
-        self.gfx.as_ref().map_or(0.0, |g| (g.scene.heat * 1.2).min(1.0))
+    /// What can be heard around the wheel.
+    pub fn air(&self) -> Air {
+        match (self.save.indoors, self.save.dark) { (false, false) => Air::Meadow, (false, true) => Air::MeadowNight, (true, false) => Air::Workshop, _ => Air::WorkshopNight }
+    }
+    fn place(&self) -> Place {
+        if self.save.indoors { Place::Workshop } else { Place::Meadow }
     }
     pub fn render_scale(&self) -> f32 {
         self.scale
@@ -236,20 +256,21 @@ impl App {
     fn show(&mut self, v: Vase, look: Look) {
         self.shown = v;
         self.look = look;
-        (self.remesh, self.repaint) = (true, true);
+        (self.remesh, self.repaint, self.recut) = (true, true, true);
+        self.cut_wait = 0.0;
         self.squash.x = -0.35;
         self.squash.v = 0.0;
     }
 
     fn show_home(&mut self) {
         if let Some(w) = &self.save.work {
-            let look = if w.stage == Stage::Paint { Look { toast: w.toast, ..Look::DONE } } else { Look::RAW };
+            let look = if w.stage == Stage::Paint { Look::DONE } else { Look::RAW };
             self.show(w.vase.clone(), look);
         } else {
             // Something pretty made from what is owned.
-            let mut r = Rng::new(self.save.done as u64 * 31 + self.save.sold as u64 * 7 + 8);
-            let mut v = Vase::random(&mut r, &self.save.parts, 3);
-            v.coat = crate::paint::Coat::random(&mut r, &self.save.pigments, &self.save.patterns, &self.save.finishes, 3);
+            let mut r = Rng::new(self.save.done as u64 * 31 + self.save.sold as u64 * 7 + 39);
+            let mut v = Vase::random(&mut r, &self.save.parts, &self.save.carves, 3);
+            v.coat = crate::paint::Coat::random(&mut r, &self.save.pigments, &self.save.patterns, &self.save.finishes, &self.save.tattoos, 3);
             self.show(v, Look::DONE);
         }
         self.spin = 0.35;
@@ -268,22 +289,26 @@ impl App {
     }
 
     fn begin(&mut self, o: Option<Order>) {
-        self.save.work = Some(Work { vase: Vase::lump(), stage: Stage::Shape, toast: 0.0, order: o });
+        self.save.work = Some(Work { vase: Vase::lump(), stage: Stage::Shape, order: o });
         self.tool = Tool::Wheel;
         self.undo.clear();
         self.band = None;
+        self.ready_forms = true;
         self.go(Screen::Work);
-        self.ui.cue(Cue::Dip);
+        // The lump falls on the wheel, which stands still at first.
+        self.lift = Spring { x: 0.75, v: 0.0 };
+        self.spin = 0.0;
     }
 
     fn show_work(&mut self) {
         let Some(w) = &self.save.work else { return self.go(Screen::Home) };
         let paint = w.stage == Stage::Paint;
-        let look = if paint { Look { toast: w.toast, ..Look::DONE } } else { Look::RAW };
+        let look = if paint { Look::DONE } else { Look::RAW };
         self.show(w.vase.clone(), look);
         if paint && !PAINTING.iter().any(|t| t.0 == self.tool) { self.tool = Tool::Color; }
         if !paint && !SHAPING.iter().any(|t| t.0 == self.tool) { self.tool = Tool::Wheel; }
-        self.spin = if paint { 0.0 } else { 2.0 };
+        self.spin = 0.0;
+        self.band = self.last_of();
         self.rewish = true;
         self.worked = 0.0;
     }
@@ -303,7 +328,19 @@ impl App {
         if let Some(w) = &mut self.save.work {
             f(&mut w.vase);
             self.shown = w.vase.clone();
-            if shape { self.remesh = true } else { self.repaint = true }
+            if shape { self.remesh = true; self.recut |= !self.shown.carve.is_empty(); } else { self.repaint = true }
+        }
+    }
+
+    /// The newest thing which the tool in the hand can change.
+    fn last_of(&self) -> Option<usize> {
+        let l = &self.shown.coat.layers;
+        match self.tool {
+            Tool::Carve => self.shown.carve.len().checked_sub(1),
+            Tool::Pattern => l.iter().rposition(|l| matches!(l, Layer::Band { .. })),
+            Tool::Tattoo => l.iter().rposition(|l| matches!(l, Layer::Tattoo { .. })),
+            Tool::Color => l.iter().rposition(Layer::zone),
+            _ => None,
         }
     }
 
@@ -311,8 +348,8 @@ impl App {
         if let (Some(v), Some(w)) = (self.undo.pop(), &mut self.save.work) {
             w.vase = v.clone();
             self.shown = v;
-            (self.remesh, self.repaint) = (true, true);
-            self.band = None;
+            (self.remesh, self.repaint, self.recut) = (true, true, true);
+            self.band = self.last_of();
             self.squash.v += 2.0;
             self.ui.cue(Cue::Close);
         } else {
@@ -341,7 +378,7 @@ impl App {
             g.snap = Target::new(&g.gl, w, h);
         }
         match (&g.snap, flip) {
-            (Some(s), Some(at)) => {
+            (Some(s), Some((at, _))) => {
                 let (fbo, t) = (s.fbo, s.t);
                 self.paint(&mut g, Some(fbo));
                 self.ui.iris(at, 0.0, [1.0; 4], Some(t));
@@ -350,8 +387,8 @@ impl App {
             }
             _ => self.paint(&mut g, None),
         }
-        if let Some(at) = flip {
-            self.save.dark = !self.save.dark;
+        if let Some((at, place)) = flip {
+            if place { self.save.indoors = !self.save.indoors } else { self.save.dark = !self.save.dark }
             self.ui.theme = if self.save.dark { DARK } else { LIGHT };
             self.reveal = Some((at, 0.0));
             self.ui.cue(Cue::Toggle);
@@ -379,7 +416,7 @@ impl App {
         let sway = (self.ui.time * 0.23).sin();
         match (self.screen, self.stage()) {
             (Screen::Intro | Screen::Home | Screen::Story(_), _) => e(vec3(0.22 * sway, 1.36, 2.55), vec3(0.0, 1.16, -1.0), 40.0),
-            (Screen::Work, Some(Stage::Bake)) => e(vec3(0.86, 1.32, 1.05), vec3(2.6, 1.22, 1.05), 46.0),
+            (Screen::Work, Some(Stage::Bake)) => e(vec3(0.0, 1.38, 2.10), vec3(0.0, 1.20, 0.0), 37.0),
             (Screen::Work, _) => e(vec3(0.0, 1.36, 1.92), vec3(0.0, 1.14, 0.0), 35.0),
             (Screen::Auction, _) => e(vec3(0.30 * sway, 1.30, 1.95), vec3(0.0, 1.12, 0.0), 35.0),
             _ => e(vec3(0.10 * sway, 1.34, 1.85), vec3(0.0, 1.13, 0.0), 35.0),
@@ -389,7 +426,7 @@ impl App {
     /// Height of what covers the lower part of the screen.
     fn covered(&self) -> f32 {
         match (self.screen, self.stage()) {
-            (Screen::Work, Some(Stage::Bake)) => 210.0,
+            (Screen::Work, Some(Stage::Bake)) => 60.0,
             (Screen::Work, _) => 262.0,
             (Screen::Orders, _) => 292.0,
             (Screen::Auction, _) => 270.0,
@@ -405,9 +442,7 @@ impl App {
     }
 
     fn table(&self) -> Vec3 {
-        let t = self.travel.x;
-        let (a, b) = (vec3(0.0, room::TABLE, 0.0), room::KILN);
-        a.lerp(b, t) + Vec3::Y * 0.35 * (t.clamp(0.0, 1.0) * PI).sin()
+        vec3(0.0, room::TABLE + self.lift.x.max(0.0), 0.0)
     }
 
     fn think(&mut self, dt: f32, g: &mut Gfx) {
@@ -423,9 +458,19 @@ impl App {
         }
         let goal = self.goal();
         for (s, v) in self.camera.iter_mut().zip(goal) { s.step(v, 22.0, 9.4, dt); }
-        let inside = self.stage() == Some(Stage::Bake) && self.screen == Screen::Work && !self.out;
-        self.travel.step(if inside { 1.0 } else { 0.0 }, 26.0, 9.6, dt);
-        self.squash.step(0.0, 330.0, 13.0, dt);
+        let baking = self.stage() == Some(Stage::Bake) && self.screen == Screen::Work;
+        if !baking {
+            let was = self.lift.x;
+            // Falls freely and stays.
+            self.lift.v -= 7.5 * dt;
+            self.lift.x += self.lift.v * dt;
+            if self.lift.x <= 0.0 {
+                if was > 0.02 { self.squash.v -= 5.5; self.ui.cue(Cue::Dip); self.ui.cue(Cue::Stamp); }
+                self.lift = Spring { x: 0.0, v: 0.0 };
+            }
+            self.look.heat *= 1.0 - (dt * 0.9).min(1.0);
+        }
+        self.squash.step(0.0, 330.0, 24.0, dt);
         let c = self.covered();
         let wish = self.screen == Screen::Work && self.stage() != Some(Stage::Bake) && self.save.work.as_ref().is_some_and(|w| w.order.is_some());
         // Makes room for the card, which only narrow screens need.
@@ -433,12 +478,20 @@ impl App {
         self.ui.spring(id("shift"), c / self.ui.h * 0.86, GENTLE);
         self.coins += (self.save.coins as f32 - self.coins) * (1.0 - (-dt * 7.0).exp());
         self.angle += self.spin * dt;
-        g.scene.time = (g.scene.time + dt) % 6000.0;
         g.scene.night = self.save.dark;
-        let burn = if inside { 1.0 } else { 0.0 };
-        g.scene.heat += (burn - g.scene.heat) * (1.0 - (-dt * if inside { 1.1 } else { 2.2 }).exp());
+        g.scene.place = self.place();
+        // While a vase is baked, hours fly by.
+        let fast = if baking { self.haste() } else { 0.0 };
+        g.scene.time = (g.scene.time + dt * (1.0 + 2.5 * fast)) % 6000.0;
+        g.scene.drift = (g.scene.drift + dt * (0.0016 + 0.30 * fast)) % 1.0;
+        let dusk = fast * (0.5 - 0.5 * (self.turns / 12.0 * TAU).cos());
+        g.scene.tint = Vec3::ONE.lerp(vec3(0.34, 0.30, 0.42), dusk) * (1.0 + 0.04 * (self.ui.time * 0.13).sin());
+        self.soft += (1.0 + 1.3 * fast - self.soft) * (1.0 - (-dt * 3.0).exp());
+        if let Some(sit) = self.cat.take() { g.life.call(0.42, sit); }
+        g.life.step(dt, g.scene.place);
+        for c in g.life.calls.drain(..) { self.ui.cue(c); }
 
-        if self.screen == Screen::Work && self.stage() == Some(Stage::Bake) { self.bake(dt); }
+        if baking { self.bake(dt); }
         if let Some(a) = &mut self.auction {
             if self.screen == Screen::Auction && self.sold.is_none() && self.since > 0.8 {
                 if a.tick(dt) {
@@ -468,57 +521,62 @@ impl App {
         self.since = 0.0;
     }
 
-    /// Seconds from pale to golden.
-    const BAKING: f32 = 6.0;
+    /// When the clock begins, when it rings, and when the vase is back.
+    const BAKING: [f32; 3] = [0.75, 4.6, 5.5];
 
-    fn bake(&mut self, dt: f32) {
-        self.kiln += dt;
-        if self.out {
-            let k = (self.kiln / 0.9).min(1.0);
-            self.look.kiln *= 1.0 - (dt * 3.0).min(1.0);
-            self.look.heat *= 1.0 - (dt * 1.6).min(1.0);
-            if k >= 1.0 && self.travel.x < 0.03 {
-                let w = self.save.work.as_mut().unwrap();
-                w.stage = Stage::Paint;
-                (w.vase.coat.base, w.vase.coat.accent) = (None, None);
-                self.out = false;
-                self.undo.clear();
-                self.tool = Tool::Color;
-                self.look = Look { toast: self.look.toast, ..Look::DONE };
-                (self.spin, self.since, self.lesson_time) = (0.0, 0.0, 0.0);
-                self.squash.v = -4.0;
-                self.ui.cue(Cue::Stamp);
-            }
-            return;
-        }
-        let was = self.look.toast;
-        let t = (self.kiln - 1.1).max(0.0);
-        self.look.kiln = (self.kiln / 1.6).min(1.0) * 0.8;
-        self.look.fired = (t / 1.2).min(1.0) + ((t - 1.2) / 1.4).clamp(0.0, 1.0);
-        self.look.print = 1.0 - 0.75 * (t / 2.0).min(1.0);
-        // The first vase waits until it is taken out.
-        if t > 1.2 { self.look.toast = (self.look.toast + dt / App::BAKING).min(if self.teaching("l_take") { was.max(1.0) } else { 2.0 }); }
-        self.look.heat = 0.13 * (t / 3.0).min(1.0) + 0.04 * (self.ui.time * 3.0).sin() * (t / 3.0).min(1.0);
-        if was < 0.88 && self.look.toast >= 0.88 { self.ui.cue(Cue::Ready); }
-        if self.look.toast >= 1.95 { self.take_out(); }
+    /// How fast the hours fly, 0 to 1.
+    fn haste(&self) -> f32 {
+        let [a, b, _] = App::BAKING;
+        let k = |x: f32| { let t = x.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+        k((self.kiln - a) / 1.3) * k((b - self.kiln) / 0.7)
     }
 
-    fn take_out(&mut self) {
-        self.out = true;
-        self.kiln = 0.0;
-        if let Some(w) = &mut self.save.work { w.toast = self.look.toast; }
-        self.ui.cue(Cue::Door);
-        self.ui.cue(Cue::Out);
-        self.learn("l_take");
+    /// The vase flies off, the clock races, and it comes back baked.
+    fn bake(&mut self, dt: f32) {
+        let [begin, ring, back] = App::BAKING;
+        let was = self.kiln;
+        if self.ui.p.pressed && self.kiln > 0.4 { self.hurry = 2.6; }
+        let dt = dt * self.hurry;
+        self.kiln += dt;
+        let t = self.kiln;
+        if t < ring {
+            // Slowly from the wheel, then faster.
+            self.lift.x = 1.7 * (t / begin).min(1.0).powi(3);
+            self.look = Look::RAW;
+            let step = (self.turns * 12.0).floor();
+            self.turns += dt * (0.35 + 1.15 * self.haste());
+            if t > begin * 0.6 && (self.turns * 12.0).floor() != step { let h = self.haste(); self.ui.cue(Cue::Tick(h)); }
+            return;
+        }
+        if was < ring {
+            self.ui.cue(Cue::Bell);
+            self.ui.cue(Cue::Out);
+            self.look = Look { heat: 0.62, ..Look::DONE };
+            if let Some(w) = &mut self.save.work { (w.vase.coat.base, w.vase.coat.accent) = (None, None); }
+            self.store = 9.0;
+        }
+        let k = ((t - ring) / (back - ring)).min(1.0);
+        self.lift.x = 1.7 * (1.0 - k * k * (3.0 - 2.0 * k)).powi(2);
+        self.look.heat = 0.62 - 0.30 * k;
+        if k >= 1.0 {
+            if let Some(w) = &mut self.save.work { w.stage = Stage::Paint; }
+            self.undo.clear();
+            self.tool = Tool::Color;
+            self.layer_of_color = 0;
+            self.band = None;
+            self.lift = Spring { x: 0.0, v: 0.0 };
+            (self.since, self.lesson_time) = (0.0, 0.0);
+            self.squash.v = -4.0;
+            self.ui.cue(Cue::Stamp);
+        }
     }
 
     fn start_baking(&mut self) {
         if let Some(w) = &mut self.save.work { w.stage = Stage::Bake; }
-        (self.kiln, self.out, self.look, self.since, self.lesson_time) = (0.0, false, Look::RAW, 0.0, 0.0);
-        self.spin = 0.5;
+        (self.kiln, self.hurry, self.since, self.lesson_time) = (0.0, 1.0, 0.0, 0.0);
         self.learn("l_kiln");
+        self.squash.v = 3.0;
         self.ui.cue(Cue::Door);
-        self.ui.cue(Cue::Heat);
     }
 
     fn hand_over(&mut self) {
@@ -528,7 +586,7 @@ impl App {
         self.shown = w.vase.clone();
         match w.order {
             Some(o) => {
-                let s = order::judge(&w.vase, &o.vase, w.toast);
+                let s = order::judge(&w.vase, &o.vase);
                 let pay = (o.pay as f32 * (0.35 + 0.85 * s.total)) as u32;
                 self.save.coins += pay;
                 self.save.done += 1;
@@ -539,7 +597,7 @@ impl App {
                 self.ui.cue(Cue::Win);
             }
             None => {
-                self.auction = Some(Auction::new(&w.vase, w.toast, &mut self.rng));
+                self.auction = Some(Auction::new(&w.vase, &mut self.rng));
                 self.sold = None;
                 self.screen = Screen::Auction;
                 self.ui.cue(Cue::Open);
@@ -587,8 +645,7 @@ impl App {
                 // Without a customer there is no wish.
                 if l == Some("l_wish") && self.save.work.as_ref().is_some_and(|w| w.order.is_none()) { first(&["l_form", "l_kiln"]) } else { l }
             }
-            (Sheet::None, Screen::Work, Some(Stage::Bake)) if !self.out && self.kiln > 1.6 => first(&["l_take"]),
-            (Sheet::None, Screen::Work, Some(Stage::Paint)) => first(&["l_color", "l_pattern", "l_spin", "l_give"]),
+            (Sheet::None, Screen::Work, Some(Stage::Paint)) => first(&["l_color", "l_zone", "l_pattern", "l_spin", "l_give"]),
             _ => None,
         }
     }
@@ -628,13 +685,42 @@ impl App {
                     let found = self.shown.coat.layers.iter().enumerate().rev().find_map(|(i, l)| match l { Layer::Band { at, width, .. } if (at - v).abs() < width * 0.5 + 0.03 => Some((i, at - v)), _ => None });
                     if let Some((i, off)) = found { self.remember(); self.band = Some(i); self.ui.cue(Cue::Tap); Hold::Band(i, off) } else { Hold::Turn }
                 }
+                Tool::Carve if hit.is_some() => {
+                    let v = hit.unwrap().0;
+                    let found = self.shown.carve.iter().rposition(|c| (c.at - v).abs() < c.width * 0.5 + 0.03);
+                    if let Some(i) = found { self.remember(); self.band = Some(i); self.ui.cue(Cue::Tap); Hold::Cut(i, self.shown.carve[i].at - v) } else { Hold::Turn }
+                }
+                Tool::Tattoo if hit.is_some() => {
+                    let (v, a) = hit.unwrap();
+                    let wide = TAU * self.shown.wide(v) / self.shown.height;
+                    let found = self.shown.coat.layers.iter().enumerate().rev().find_map(|(i, l)| match l {
+                        Layer::Tattoo { at, size, times, .. } => {
+                            let n = *times as f32;
+                            let d = (a / TAU - at[0]) * n;
+                            let du = (d - d.round()) / n;
+                            ((du * wide).hypot(v - at[1]) < size * 0.55 + 0.02).then_some((i, at[0] - a / TAU, at[1] - v))
+                        }
+                        _ => None,
+                    });
+                    if let Some((i, du, dv)) = found { self.remember(); self.band = Some(i); self.ui.cue(Cue::Tap); Hold::Ink(i, du, dv) } else { Hold::Turn }
+                }
+                Tool::Color if hit.is_some() && self.layer_of_color == 1 => {
+                    let v = hit.unwrap().0;
+                    // Edges are easier to catch than the field between them.
+                    let found = self.shown.coat.layers.iter().enumerate().rev().find_map(|(i, l)| match l {
+                        Layer::Zone { to, .. } if (to - v).abs() < 0.05 => Some((i, 1, to - v)),
+                        Layer::Zone { from, .. } if (from - v).abs() < 0.05 => Some((i, 0, from - v)),
+                        Layer::Zone { from, to, .. } if (*from..*to).contains(&v) => Some((i, 2, from - v)),
+                        _ => None,
+                    });
+                    if let Some((i, what, off)) = found { self.remember(); self.band = Some(i); self.ui.cue(Cue::Tap); Hold::Zone(i, what, off) } else { Hold::Turn }
+                }
                 Tool::Brush if hit.is_some() => {
                     self.remember();
                     let (v, a) = hit.unwrap();
-                    let (hue, size) = (self.hue, 0.008 + self.brush * 0.07);
-                    self.alter(true, |w| w.coat.layers.push(Layer::Stroke { hue, size, points: vec![[a / TAU, v]] }));
-                    if let Some(g) = &mut self.gfx { g.main.canvas.extend(hue, size, [a / TAU, v], [a / TAU, v]); }
-                    self.repaint = true;
+                    let (hue, size, times) = (self.hue, 0.008 + self.brush * 0.07, self.repeat);
+                    self.alter(true, |w| w.coat.layers.push(Layer::Stroke { hue, size, times, points: vec![[a / TAU, v]] }));
+                                        self.repaint = true;
                     self.ui.cue(Cue::Brush);
                     Hold::Stroke
                 }
@@ -678,6 +764,24 @@ impl App {
                 self.alter(true, |w| if let Some(Layer::Band { at, .. }) = w.coat.layers.get_mut(i) { *at = v });
                 self.repaint = true;
                 if self.teaching("l_pattern") { self.worked += moved * 0.004; }
+            }
+            Hold::Cut(i, off) if moved > 0.0 => {
+                let v = (v + off).clamp(0.04, 0.96);
+                self.alter(true, |w| if let Some(c) = w.carve.get_mut(i) { c.at = v });
+                self.remesh = false;
+            }
+            Hold::Ink(i, du, dv) if moved > 0.0 => if let Some((v, a)) = hit {
+                self.alter(false, |w| if let Some(Layer::Tattoo { at, .. }) = w.coat.layers.get_mut(i) { *at = [(a / TAU + du).rem_euclid(1.0), (v + dv).clamp(0.02, 0.98)] });
+            },
+            Hold::Zone(i, what, off) if moved > 0.0 => {
+                let v = v + off;
+                self.alter(false, |w| if let Some(Layer::Zone { from, to, .. }) = w.coat.layers.get_mut(i) {
+                    match what {
+                        0 => *from = v.clamp(0.0, *to - 0.03),
+                        1 => *to = v.clamp(*from + 0.03, 1.0),
+                        _ => { let w = *to - *from; *from = v.clamp(0.0, 1.0 - w); *to = *from + w; }
+                    }
+                });
             }
             Hold::Stroke if moved > 0.0 => if let Some((v, a)) = hit {
                 let mut u = a / TAU;
@@ -726,9 +830,10 @@ impl App {
         ((self.ui.w - w) * 0.5, w)
     }
 
-    /// A ball of clay drops, falls into pieces, and the pieces become the name.
+    /// The name rises letter by letter from behind a line, then the room opens.
     fn curtain(&mut self) {
-        let (places, cyr) = (self.letters(), self.cyrillic());
+        let places = self.letters();
+        let first = if self.cyrillic() { 6 } else { 0 };
         let u = &mut self.ui;
         let t = if self.screen == Screen::Intro { self.since } else { 2.9 + self.since };
         if self.screen == Screen::Intro {
@@ -743,40 +848,29 @@ impl App {
         if open < 1.0 { u.iris(m, open * open * far - 2.0, th.start, None); }
         // The letters move to where the home screen keeps them.
         let k = ease((t - 2.1) / 0.8);
-        let (big, top) = App::title(w, u.safe[1]);
-        let size = big + (big * 1.12 - big) * (1.0 - k);
+        let (size, top) = App::title(w, u.safe[1]);
         let y = m[1] + (top - m[1]) * k;
-        for i in 0..6 {
-            let slot = places[i] * size;
-            let split = ease((t - 0.62 - 0.03 * (2.5 - i as f32).abs()) / 0.45);
-            let turn = t - 0.95 - 0.07 * i as f32;
-            let drop = { let q = (t / 0.42).min(1.0); q * q };
-            let ground = m[1] + size * 0.22;
-            let hit = ((t - 0.42) * 16.0).sin() * (-(t - 0.42).max(0.0) * 9.0).exp() * if t > 0.42 { 0.32 } else { 0.0 };
-            let morph = (turn / 0.16).clamp(0.0, 1.0);
-            if morph < 1.0 {
-                let r = size * (0.86 - 0.40 * split);
-                let hop = (split * PI).sin() * size * 0.35 * (1.0 - split * 0.4);
-                let (bw, bh) = (r * (1.0 + hit) * (1.0 - morph * 0.4), r * (1.0 - hit) * (1.0 - morph * 0.4));
-                let yy = -size + (ground + size) * drop - bh * 0.5 - hop + size * 0.2;
-                let q = rect(m[0] + slot * split - bw * 0.5, yy - bh * 0.5, bw, bh);
-                u.shadow(rect(q.x, ground + size * 0.1, bw, 8.0), 4.0, 14.0, 0.22 * drop);
-                u.slab(q, bh * 0.5, th.main);
-            }
-            if morph > 0.0 {
-                let e = turn - 0.04;
-                let s = 1.0 + (e * 17.0).cos() * (-e.max(0.0) * 8.0).exp() * -0.55;
-                let s = s * morph;
-                let grow = ease(e / 0.3);
-                let y = y + (ground - size * 0.2 - y) * (1.0 - grow);
-                u.letter(i + if cyr { 6 } else { 0 }, [m[0] + slot, y], size * (2.0 - s).clamp(0.7, 1.3) * s.min(1.0), size * s, 0.0, th.main);
-            }
+        let line = m[1] + size * 0.44;
+        let wide = size * 3.3 * ease((t - 0.1) / 0.7) * (1.0 - ease((t - 1.75) / 0.35));
+        if wide > 1.0 { u.flat(rect(m[0] - wide * 0.5, line, wide, 2.0), 1.0, th.main); }
+        if t < 2.0 { u.clip(rect(0.0, 0.0, w, line)); }
+        for (i, place) in places.into_iter().enumerate() {
+            let up = ease((t - 0.45 - 0.07 * i as f32) / 0.7);
+            let at = [m[0] + place * size, y + size * 0.95 * (1.0 - up)];
+            App::name(u, i + first, at, size, ease((t - 2.72) / 0.3));
         }
+        if t < 2.0 { u.unclip(); }
+    }
+
+    /// One letter of the name: ink on the curtain, white with a soft shadow in the room.
+    fn name(u: &mut Ui, n: usize, m: [f32; 2], size: f32, k: f32) {
+        for (d, a) in [(1.0, 0.30), (3.0, 0.18), (6.0, 0.10)] { u.letter(n, [m[0], m[1] + d], size, size, 0.0, [0.08, 0.05, 0.03, a * k]); }
+        u.letter(n, m, size, size, 0.0, mix(u.theme.ink, rgb(0xFFFAF2), k));
     }
 
     /// Size of the letters and their height on the home screen.
     fn title(w: f32, safe: f32) -> (f32, f32) {
-        let size = (w * 0.245).min(120.0);
+        let size = (w * 0.205).min(104.0);
         (size, safe + 74.0 + size * 0.5)
     }
     /// Middle of every letter, in sizes from the middle of the name.
@@ -816,11 +910,11 @@ impl App {
         self.ui.alpha = k;
         self.ui.shift = [0.0, 60.0 * (1.0 - k)];
         let r = rect(x, self.ui.h - h - 14.0 - self.ui.safe[3], w, h);
-        self.ui.shadow(r, 34.0, 26.0, 0.35);
-        self.ui.slab(r, 34.0, t.panel);
+        self.ui.shadow(r, 26.0, 24.0, 0.28);
+        self.ui.slab(r, 26.0, t.panel);
         let icon = [Icon::Vase, Icon::Flame, Icon::Gavel][n as usize % 3];
         let b = rect(x + 20.0, r.y - 26.0, 58.0, 58.0);
-        self.ui.slab(b, 20.0, [t.accent, t.main, t.gold][n as usize % 3]);
+        self.ui.slab(b, 14.0, [t.accent, t.main, t.gold][n as usize % 3]);
         self.ui.icon(icon, b.mid(), 36.0, [t.on_accent, t.on_main, t.on_main][n as usize % 3]);
         let s = self.lang.t(["pro1", "pro2", "pro3"][n as usize % 3]);
         self.ui.paragraph(&g.gl, s, rect(x + 22.0, r.y + 42.0, w - 44.0, 0.0), 16.5, Face::Text, Align::Left, t.ink);
@@ -848,16 +942,9 @@ impl App {
         let k = |s: f32, d: f32| ease((s - d) / 0.45);
         if self.since >= 0.6 || self.stored.is_empty() {
             let cyr = self.cyrillic();
-            let beat = self.ui.time;
             let places = self.letters();
-            for i in 0..6 {
-                let m = [w * 0.5 + places[i] * size, top];
-                // Each letter is soft and can be poked.
-                let name = id("letter") ^ (i as u64) << 8;
-                let (p, _) = self.ui.press(name, rect(m[0] - size * 0.3, m[1] - size * 0.45, size * 0.6, size * 0.8));
-                let live = ((self.since - 0.6) * 0.7).clamp(0.0, 1.0);
-                let b = (beat * 1.3 + i as f32 * 0.7).sin() * 0.014 * live;
-                self.ui.letter(i + if cyr { 6 } else { 0 }, m, size * (1.0 + 0.18 * p - b), size * (1.0 - 0.22 * p + b), 0.0, t.main);
+            for (i, place) in places.into_iter().enumerate() {
+                App::name(&mut self.ui, i + if cyr { 6 } else { 0 }, [w * 0.5 + place * size, top], size, 1.0);
             }
         }
         let (x, cw) = self.column();
@@ -881,8 +968,8 @@ impl App {
             let r = rect(x + (bw + gap) * i as f32, low - 78.0, bw, 78.0);
             let (p, click) = self.ui.press(id("home") ^ (i as u64) << 8, r);
             let q = r.scale(1.0 - 0.06 * p);
-            self.ui.shadow(q, 24.0, 14.0, 0.28);
-            self.ui.slab(q, 24.0, t.panel);
+            self.ui.shadow(q, 18.0, 14.0, 0.28);
+            self.ui.slab(q, 18.0, t.panel);
             self.ui.icon(icon, [q.mid()[0], q.y + 29.0], 34.0 + 4.0 * p, [t.accent, t.main, t.gold][i]);
             self.ui.label(&g.gl, self.lang.t(s2), q.mid()[0], q.y + 60.0, 13.5, bw - 14.0, Face::Head, Align::Center, t.ink);
             if i == 0 && !self.save.orders.is_empty() {
@@ -943,37 +1030,16 @@ impl App {
         }
     }
 
-    /// Head of clay. Every customer has a skin, hair and shirt of their own.
-    fn person(&mut self, who: usize, m: [f32; 2], s: f32) {
-        const LOOKS: [(u32, u32, u32, u8); PEOPLE] = [
-            (0xF0C8A4, 0xE4E0DC, 0x9A6FA8, 1), (0xD99E75, 0xF4F0E6, 0x2C4C74, 2), (0xF6D2B4, 0xC8672E, 0xE8B23C, 3), (0xE8B48C, 0x3A2A22, 0xF4F0E8, 4), (0xEBC49A, 0x4A4A50, 0x4E7A62, 0),
-            (0xF1C6A2, 0x8A5A30, 0xC9553F, 0), (0xB87850, 0x2A1C1A, 0xD04870, 1), (0xF3D3AE, 0x26262C, 0x6FA05A, 3), (0xE3AC82, 0xB08040, 0x3F6FB0, 2), (0xC98A62, 0x7A2A2A, 0xE08A3C, 1),
-        ];
-        let (skin, hair, shirt, kind) = LOOKS[who % PEOPLE];
-        let (skin, hair, shirt) = (rgb(skin), rgb(hair), rgb(shirt));
-        let u = &mut self.ui;
-        let blink = ((u.time * 0.37 + who as f32 * 1.7).fract() - 0.96).max(0.0) * 25.0;
-        u.slab(rect(m[0] - s * 0.40, m[1] + s * 0.26, s * 0.80, s * 0.34), s * 0.16, shirt);
-        if kind == 1 { u.icon(Icon::Ball, [m[0], m[1] - s * 0.44], s * 0.30, hair); }
-        if kind == 3 { for d in [-1.0, 1.0] { u.icon(Icon::Ball, [m[0] + d * s * 0.36, m[1] - s * 0.22], s * 0.30, hair); } }
-        u.icon(Icon::Ball, m, s * 0.80, skin);
-        if kind == 2 {
-            u.slab(rect(m[0] - s * 0.38, m[1] - s * 0.34, s * 0.76, s * 0.12), s * 0.05, shirt);
-            u.slab(rect(m[0] - s * 0.29, m[1] - s * 0.50, s * 0.58, s * 0.22), s * 0.10, shirt);
-            u.slab(rect(m[0] - s * 0.26, m[1] + s * 0.14, s * 0.52, s * 0.20), s * 0.09, hair);
-        } else if kind == 4 {
-            u.slab(rect(m[0] - s * 0.27, m[1] - s * 0.44, s * 0.54, s * 0.20), s * 0.06, shirt);
-            for d in [-0.2, 0.0, 0.2] { u.icon(Icon::Ball, [m[0] + d * s, m[1] - s * 0.50], s * 0.32, shirt); }
-            u.slab(rect(m[0] - s * 0.17, m[1] + s * 0.05, s * 0.34, s * 0.08), s * 0.04, hair);
-        } else {
-            u.icon(Icon::Hair, [m[0], m[1] - s * 0.04], s * 0.90, hair);
-        }
-        for d in [-1.0, 1.0] {
-            let e = s * 0.09;
-            let eh = e * (1.0 - blink.min(0.85)) * 1.25;
-            u.flat(rect(m[0] + d * s * 0.14 - e * 0.5, m[1] - eh * 0.5 + s * 0.01, e, eh), e * 0.5, [0.13, 0.09, 0.08, 1.0]);
-        }
-        if kind != 2 { u.icon(Icon::Smile, [m[0], m[1] + s * 0.10], s * 0.52, [0.45, 0.16, 0.13, 1.0]); }
+    /// A round badge with the first letter of the name, in a colour of their own.
+    fn person(&mut self, gl: &Gl, who: usize, m: [f32; 2], s: f32) {
+        const COLORS: [u32; PEOPLE] = [0x7D5A7A, 0x3E5674, 0xA9792F, 0x8C5B3C, 0x4E6B58, 0xA44E3B, 0x8E3F5A, 0x5F7D4A, 0x46708F, 0xB0672F];
+        let name = self.lang.t(NAMES[who % PEOPLE]);
+        let c = name.split(' ').next_back().and_then(|n| n.chars().next()).unwrap_or(' ');
+        let r = rect(m[0] - s * 0.5, m[1] - s * 0.5, s, s);
+        self.ui.shadow(r, s * 0.5, 8.0, 0.2);
+        self.ui.flat(r.grow(2.0), s, self.ui.theme.panel);
+        self.ui.slab(r, s * 0.5, rgb(COLORS[who % PEOPLE]));
+        self.ui.text(gl, c.encode_utf8(&mut [0; 4]), m[0], m[1], s * 0.46, Face::Head, Align::Center, rgb(0xFFFAF2));
     }
 
     fn top_bar(&mut self, g: &mut Gfx) -> bool {
@@ -994,8 +1060,8 @@ impl App {
         self.ui.alpha = e;
         self.ui.shift = [0.0, 70.0 * (1.0 - e)];
         let r = rect(x, self.ui.h - h - 12.0 - self.ui.safe[3], w, h);
-        self.ui.shadow(r, 34.0, 24.0, 0.35);
-        self.ui.slab(r, 34.0, t.panel);
+        self.ui.shadow(r, 26.0, 24.0, 0.28);
+        self.ui.slab(r, 26.0, t.panel);
         let n = self.save.orders.len();
         if n == 0 {
             self.ui.icon(Icon::Letter, [r.mid()[0], r.y + 52.0], 56.0, t.key);
@@ -1022,7 +1088,7 @@ impl App {
                 if off.abs() > w { continue }
                 let (who, story, pay) = { let o = &self.save.orders[i]; (o.who as usize, o.story, o.pay) };
                 let q = area.moved(off, 0.0);
-                self.person(who, [q.x + 48.0, q.y + 56.0], 66.0);
+                self.person(&g.gl, who, [q.x + 48.0, q.y + 56.0], 58.0);
                 self.ui.label(&g.gl, self.lang.t(NAMES[who]), q.x + 94.0, q.y + 42.0, 19.0, q.w - 196.0, Face::Head, Align::Left, t.ink);
                 self.ui.icon(Icon::Coin, [q.x + 105.0, q.y + 68.0], 21.0, t.gold);
                 self.ui.text(&g.gl, &pay.to_string(), q.x + 120.0, q.y + 68.0, 16.0, Face::Head, Align::Left, t.soft);
@@ -1054,7 +1120,7 @@ impl App {
         let (x, w) = self.column();
         let (safe, h) = (self.ui.safe, self.ui.h);
         let y = safe[1] + 12.0;
-        if stage == Stage::Bake { return self.kiln_panel(g) }
+        if stage == Stage::Bake { return self.clock(g) }
         if self.ui.key(id("back"), rect(x, y, 46.0, 46.0), Icon::Back, t.panel, t.ink) { return self.go(Screen::Home) }
         if self.ui.key(id("undo"), rect(x + w - 46.0, y, 46.0, 46.0), Icon::Undo, if self.undo.is_empty() { fade(t.panel, 0.6) } else { t.panel }, if self.undo.is_empty() { t.soft } else { t.ink }) { self.undo(); }
         let order = self.save.work.as_ref().and_then(|w| w.order.clone());
@@ -1062,16 +1128,13 @@ impl App {
             let r = self.wish_card();
             let (p, click) = self.ui.press(id("wish"), r);
             let q = r.scale(1.0 - 0.05 * p);
-            self.ui.shadow(q, 22.0, 14.0, 0.3);
-            self.ui.slab(q, 22.0, t.panel);
-            if let Some(c) = &g.card { self.ui.image(c.t, rect(q.x + 5.0, q.y + 5.0, q.w - 10.0, q.h - 32.0), [0.0, 0.0, 1.0, 1.0]); }
+            self.ui.shadow(q, 16.0, 14.0, 0.22);
+            self.ui.slab(q, 16.0, t.panel);
+            if let Some(c) = &g.card { self.ui.image(c.t, rect(q.x + 5.0, q.y + 5.0, q.w - 10.0, q.h - 10.0), [0.0, 0.0, 1.0, 1.0]); }
             let made = &self.save.work.as_ref().unwrap().vase;
-            let like = if stage == Stage::Shape { order::shape_match(made, &o.vase) * 0.8 + 0.2 * f32::from(made.parts == o.vase.parts) } else { order::judge(made, &o.vase, self.look.toast).total };
-            let k = self.ui.spring(id("like"), like, GENTLE).clamp(0.0, 1.0);
-            let bar = rect(q.x + 12.0, q.y + q.h - 21.0, q.w - 61.0, 9.0);
-            self.ui.flat(bar, 4.5, mix(t.key, t.ink, 0.12));
-            self.ui.flat(rect(bar.x, bar.y, (bar.w * k).max(9.0), bar.h), 4.5, mix(t.main, t.accent, ((k - 0.4) * 2.0).clamp(0.0, 1.0)));
-            self.ui.text(&g.gl, &format!("{}%", (k * 100.0).round()), q.x + q.w - 10.0, bar.mid()[1], 12.5, Face::Head, Align::Right, t.ink);
+            let s = order::judge(made, &o.vase);
+            let like = if stage == Stage::Shape { s.shape * 0.75 + s.parts * 0.25 } else { s.total };
+            self.likeness(&g.gl, like, rect(x + 56.0, y, w - 112.0, 46.0));
             if click { self.learn("l_wish"); self.sheet(Sheet::Wish); }
             if stage == Stage::Shape { self.guide(&o.vase); }
         }
@@ -1090,15 +1153,15 @@ impl App {
             return;
         }
         let r = rect(x, py, w, ph);
-        self.ui.shadow(r, 32.0, 24.0, 0.35);
-        self.ui.slab(r, 32.0, t.panel);
+        self.ui.shadow(r, 26.0, 24.0, 0.35);
+        self.ui.slab(r, 26.0, t.panel);
         // Nothing below the panel should feel the finger.
         let tools: &[(Tool, Icon, &str)] = if stage == Stage::Shape { &SHAPING } else { &PAINTING };
         let tw = (w - 20.0) / tools.len() as f32;
         let at = tools.iter().position(|a| a.0 == self.tool).unwrap_or(0);
         let sx = self.ui.spring(id("tab"), at as f32, BOUNCY);
         let ty = r.y + ph - 74.0;
-        self.ui.slab(rect(x + 10.0 + sx * tw + 3.0, ty, tw - 6.0, 64.0), 20.0, t.accent);
+        self.ui.slab(rect(x + 10.0 + sx * tw + 3.0, ty, tw - 6.0, 64.0), 14.0, t.accent);
         for (i, (tool, icon, s)) in tools.iter().enumerate() {
             let q = rect(x + 10.0 + tw * i as f32, ty, tw, 64.0);
             let (p, click) = self.ui.press(id("tool") ^ (i as u64) << 8, q);
@@ -1111,7 +1174,7 @@ impl App {
                 self.ui.cue(Cue::Toggle);
                 self.ui.set(id("options"), 0.0);
                 if self.tool == Tool::Form { self.lesson_time = 0.0; }
-                if self.tool == Tool::Pattern { self.band = self.shown.coat.layers.iter().rposition(|l| matches!(l, Layer::Band { .. })); }
+                self.band = self.last_of();
             }
         }
         let k = self.ui.spring(id("options"), 1.0, SNAPPY);
@@ -1121,15 +1184,59 @@ impl App {
         (self.ui.alpha, self.ui.shift) = (1.0, [0.0; 2]);
         self.ui.grab(id("panel"), r);
         // On the wheel it turns by itself, otherwise it slows down.
-        let wheel = stage == Stage::Shape && matches!(self.tool, Tool::Wheel | Tool::Smooth);
+        let wheel = match self.tool { Tool::Wheel | Tool::Smooth => 5.2, Tool::Form => 1.4, Tool::Carve | Tool::Parts => 0.7, _ => 0.0 };
         self.work_touch_with(g);
         if self.hold != Hold::Turn {
-            let to = if wheel { 2.4 } else { 0.0 };
-            let quick = if self.hold == Hold::None { 2.6 } else { 9.0 };
+            let to = if self.lift.x > 0.0 || matches!(self.hold, Hold::Cut(..)) { 0.0 } else { wheel };
+            // It takes a moment to get going.
+            let quick = if to > self.spin { 1.1 } else if self.hold == Hold::None { 2.6 } else { 9.0 };
             self.spin += (to - self.spin) * (1.0 - (-self.ui.dt * quick).exp());
         }
+        self.handles();
         if self.worked > 0.09 && self.teaching("l_wheel") { self.learn("l_wheel"); self.worked = 0.0; }
         if self.worked > 0.5 && self.teaching("l_pattern") { self.learn("l_pattern"); self.worked = 0.0; }
+    }
+
+    /// Marks on the outline of the vase which show what can be dragged.
+    fn handles(&mut self) {
+        let Some(i) = self.band else { return };
+        let marks: Vec<f32> = match (self.tool, self.shown.coat.layers.get(i)) {
+            (Tool::Carve, _) => self.shown.carve.get(i).map(|c| vec![c.at]).unwrap_or_default(),
+            (Tool::Color, Some(Layer::Zone { from, to, .. })) if self.layer_of_color == 1 => vec![*from, *to],
+            (Tool::Pattern, Some(Layer::Band { at, .. })) => vec![*at],
+            _ => return,
+        };
+        let t = self.ui.theme;
+        let m = self.view().matrix();
+        let at = self.table() + Vec3::Y * self.shown.foot();
+        for v in marks {
+            let v = v.clamp(0.0, 1.0);
+            for s in [-1.0, 1.0] {
+                let q = m.project_point3(at + vec3(s * (self.shown.wide(v) + 0.012), v * self.shown.height, 0.0));
+                let p = [(q.x * 0.5 + 0.5) * self.ui.w + s * 9.0, (0.5 - q.y * 0.5) * self.ui.h];
+                let b = rect(p[0] - 9.0, p[1] - 4.5, 18.0, 9.0);
+                self.ui.shadow(b, 4.5, 6.0, 0.35);
+                self.ui.flat(b, 4.5, t.panel);
+                self.ui.flat(b.grow(-2.2), 2.4, t.accent);
+            }
+        }
+    }
+
+    /// How close the vase is to the wish, along the top of the screen.
+    fn likeness(&mut self, gl: &Gl, like: f32, r: Rect) {
+        let t = self.ui.theme;
+        let k = self.ui.spring(id("like"), like, GENTLE).clamp(0.0, 1.0);
+        let full = self.ui.spring(id("alike"), if like >= 0.999 { 1.0 } else { 0.0 }, SNAPPY).clamp(0.0, 1.0);
+        self.ui.shadow(r, r.h * 0.30, 10.0, 0.22);
+        self.ui.slab(r, r.h * 0.30, t.panel);
+        let color = mix(mix(t.main, t.gold, (k * 1.6).min(1.0)), t.accent, ((k - 0.62) * 3.4).clamp(0.0, 1.0));
+        self.ui.label(gl, self.lang.t("like"), r.x + 14.0, r.y + 16.0, 13.5, r.w - 84.0, Face::Text, Align::Left, t.ink);
+        let right = r.x + r.w - 14.0;
+        self.ui.text(gl, &format!("{}%", (k * 100.0).round()), right - 20.0 * full, r.y + 16.0, 15.0, Face::Head, Align::Right, t.ink);
+        if full > 0.02 { self.ui.icon(Icon::Check, [right - 8.0, r.y + 16.0], 18.0 * full, t.accent); }
+        let bar = rect(r.x + 14.0, r.y + 31.0, r.w - 28.0, 6.0);
+        self.ui.flat(bar, 3.0, mix(t.key, t.ink, 0.10));
+        self.ui.flat(rect(bar.x, bar.y, (bar.w * k).max(6.0), bar.h), 3.0, color);
     }
 
     /// The brush draws right on the picture of the vase.
@@ -1138,9 +1245,12 @@ impl App {
         let layers = self.shown.coat.layers.len();
         self.work_touch();
         if self.hold == Hold::Stroke {
-            if let Some(Layer::Stroke { hue, size, points }) = self.shown.coat.layers.last() {
+            if let Some(Layer::Stroke { hue, size, times, points }) = self.shown.coat.layers.last() {
                 let old = if self.shown.coat.layers.len() != layers { 0 } else { old };
-                for i in old..points.len() { g.main.canvas.extend(*hue, *size, points[i.saturating_sub(1)], points[i]); }
+                for i in old..points.len() { for k in 0..*times {
+                    let turn = |p: [f32; 2]| [p[0] + k as f32 / *times as f32, p[1]];
+                    g.main.canvas.extend(*hue, *size, turn(points[i.saturating_sub(1)]), turn(points[i]));
+                } }
                 self.repaint = false;
                 self.remesh = false;
             }
@@ -1149,7 +1259,7 @@ impl App {
 
     fn wish_card(&self) -> Rect {
         let (x, _) = self.column();
-        rect(x, self.ui.safe[1] + 68.0, 98.0, 132.0)
+        rect(x, self.ui.safe[1] + 68.0, 98.0, 112.0)
     }
     fn next_key(&self, w: f32, panel: f32) -> Rect {
         let (x, cw) = self.column();
@@ -1244,7 +1354,6 @@ impl App {
     fn options(&mut self, g: &mut Gfx, r: Rect) {
         let t = self.ui.theme;
         let half = (r.w - 18.0) * 0.5;
-        let cell = |i: usize, j: usize| rect(r.x + (half + 18.0) * i as f32, r.y + 10.0 + 58.0 * j as f32, half, 40.0);
         match self.tool {
             Tool::Wheel | Tool::Smooth => {
                 if let Some(v) = self.slide(g, "size", rect(r.x, r.y + 16.0, r.w, 40.0), "size", self.size_of, 0) { self.size_of = v; }
@@ -1257,6 +1366,19 @@ impl App {
                 if let Some(v) = self.slide(g, "size", rect(r.x, r.y + 78.0, r.w, 40.0), "size", self.size_of, 0) { self.size_of = v; }
             }
             Tool::Form => {
+                let items = [(Some(Icon::Forms), self.lang.t("ready")), (Some(Icon::Sliders), self.lang.t("sizes"))];
+                if let Some(i) = self.ui.choice(&g.gl, id("forms"), rect(r.x, r.y, r.w, 38.0), &items, usize::from(!self.ready_forms)) { self.ready_forms = i == 0; }
+                if self.ready_forms {
+                    if let Some(k) = self.forms(g, rect(r.x, r.y + 50.0, r.w, 96.0)) {
+                        self.remember();
+                        self.alter(true, |w| w.form(k));
+                        self.squash.v += 4.0;
+                        self.ui.cue(Cue::Pop);
+                        if self.teaching("l_form") { self.learn("l_form"); }
+                    }
+                    return;
+                }
+                let cell = |i: usize, j: usize| rect(r.x + (half + 18.0) * i as f32, r.y + 48.0 + 52.0 * j as f32, half, 40.0);
                 let v = &self.shown;
                 let (h, s, f, w) = ((v.height - MIN_H) / (MAX_H - MIN_H), if v.sides < 3 { 0.0 } else { (v.sides as f32 - 2.0) / 10.0 }, v.facet * 0.5 + 0.5, v.twist + 0.5);
                 let mut used = false;
@@ -1268,6 +1390,37 @@ impl App {
                 if let Some(v) = self.slide(g, "f_facet", cell(0, 1), "facet", f, 0) { used = true; self.alter(true, |w| { w.facet = v * 2.0 - 1.0; if w.sides < 3 { w.sides = 6; } }); }
                 if let Some(v) = self.slide(g, "f_twist", cell(1, 1), "twist", w, 0) { used = true; let v = if (v - 0.5).abs() < 0.03 { 0.0 } else { v - 0.5 }; self.alter(true, |w| { w.twist = v; if w.sides < 3 { w.sides = 6; w.facet = 0.8; } }); }
                 if used { self.ui.cue(Cue::Squish(0.3)); if self.teaching("l_form") { self.learn("l_form"); } }
+            }
+            Tool::Carve => {
+                let list = self.save.carves.clone();
+                let now = self.band.and_then(|i| self.shown.carve.get(i).copied().map(|c| (i, c)));
+                if let Some(k) = self.strip("carves", rect(r.x, r.y, r.w, 46.0), 2, &list, now.map(|c| c.1.kind)) {
+                    self.remember();
+                    // A tap on another one changes the chosen band, unless it is the same.
+                    let taken: Vec<f32> = self.shown.carve.iter().map(|c| c.at).collect();
+                    let at = roomy(&taken);
+                    if taken.len() < 6 {
+                        self.alter(true, |w| w.carve.push(Carve { kind: k, at, width: 0.24, count: if k == 9 { 14 } else { 16 }, depth: 0.7 }));
+                        self.band = Some(taken.len());
+                        self.recut = true;
+                        self.squash.v += 2.5;
+                        self.ui.cue(Cue::Stamp);
+                    } else { self.ui.cue(Cue::Refuse); }
+                } else if let Some((i, c)) = now {
+                    let edit = |a: &mut App, f: &mut dyn FnMut(&mut Carve)| { a.alter(true, |w| if let Some(c) = w.carve.get_mut(i) { f(c) }); a.remesh = false; };
+                    if self.ui.key(id("bin"), rect(r.x + r.w - 40.0, r.y + 58.0, 40.0, 40.0), Icon::Bin, t.key, t.main) {
+                        self.remember();
+                        self.alter(true, |w| { w.carve.remove(i); });
+                        self.recut = true;
+                        self.band = self.last_of();
+                        self.ui.cue(Cue::Close);
+                    } else {
+                        let part = (r.w - 50.0 - 18.0) * 0.5;
+                        if let Some(v) = self.slide(g, "c_width", rect(r.x, r.y + 56.0, part, 40.0), "width", (c.width - 0.05) / 0.95, 0) { edit(self, &mut |c| c.width = 0.05 + v * 0.95); }
+                        if let Some(v) = self.slide(g, "c_count", rect(r.x + part + 18.0, r.y + 56.0, part, 40.0), "count", (c.count as f32 - 4.0) / 36.0, 18) { edit(self, &mut |c| c.count = (4.0 + v * 36.0).round() as u8); }
+                        if let Some(v) = self.slide(g, "c_depth", rect(r.x, r.y + 106.0, r.w, 40.0), "depth", c.depth * 0.5 + 0.5, 0) { let v = v * 2.0 - 1.0; edit(self, &mut |c| c.depth = if v.abs() < 0.08 { 0.08f32.copysign(v) } else { v }); }
+                    }
+                } else { self.hint(g, r, "carve_hint"); }
             }
             Tool::Parts => {
                 let items = PART.map(|p| (None, self.lang.t(p)));
@@ -1288,14 +1441,15 @@ impl App {
                 }
             }
             Tool::Color => {
-                let items = ["base", "fade", "accent"].map(|p| (None, self.lang.t(p)));
-                if let Some(i) = self.ui.choice(&g.gl, id("layer"), rect(r.x, r.y, r.w, 34.0), &items, self.layer_of_color) { self.layer_of_color = i; }
+                let items = ["base", "zone", "fade", "accent"].map(|p| (None, self.lang.t(p)));
+                if let Some(i) = self.ui.choice(&g.gl, id("layer"), rect(r.x, r.y, r.w, 34.0), &items, self.layer_of_color) { self.layer_of_color = i; self.band = self.last_of(); }
+                if self.layer_of_color == 1 { return self.zones(g, r) }
                 let k = self.layer_of_color;
                 let c = &self.shown.coat;
-                let now = [c.base, c.fade, c.accent][k];
+                let now = [c.base, None, c.fade, c.accent][k];
                 let set = |a: &mut App, h: Option<Hue>, big: bool| {
                     if big { a.remember(); a.squash.v += 1.5; }
-                    a.alter(false, |w| *[&mut w.coat.base, &mut w.coat.fade, &mut w.coat.accent][k] = h);
+                    a.alter(false, |w| match k { 0 => w.coat.base = h, 2 => w.coat.fade = h, _ => w.coat.accent = h });
                 };
                 if let Some(i) = self.swatches("pigments", rect(r.x, r.y + 47.0, r.w, 42.0), now.map(|h| h.id), true) {
                     set(self, i.map(|i| Hue { id: i, tint: now.map_or(0.0, |h| h.tint) }), true);
@@ -1305,34 +1459,16 @@ impl App {
             }
             Tool::Pattern => {
                 let list = self.save.patterns.clone();
-                let row = rect(r.x, r.y, r.w, 46.0);
-                let step = 52.0;
-                let off = self.ui.scroll(id("patterns"), row, (list.len() + 1) as f32 * step - 6.0 - r.w, 0);
                 let band = self.band.and_then(|i| match self.shown.coat.layers.get(i) { Some(Layer::Band { pattern, hue, width, count, .. }) => Some((i, *pattern, *hue, *width, *count)), _ => None });
-                self.ui.clip(row.grow(5.0));
-                let mut pick = None;
-                for (i, p) in list.iter().enumerate() {
-                    let q = rect(r.x + step * i as f32 - off, r.y, 46.0, 46.0);
-                    let (k, click) = self.ui.press(id("pattern") ^ (*p as u64 + 1) << 8, q);
-                    let on = band.is_some_and(|b| b.1 == *p);
-                    self.ui.slab(q.scale(1.0 - 0.1 * k), 15.0, if on { t.accent } else { t.key });
-                    self.ui.pattern(*p, q.scale(0.80 - 0.08 * k), if on { t.on_accent } else { t.ink });
-                    if click { pick = Some(*p); }
-                }
-                let q = rect(r.x + step * list.len() as f32 - off, r.y, 46.0, 46.0);
-                let (k, click) = self.ui.press(id("pattern") ^ 0xFFE00, q);
-                self.ui.slab(q.scale(1.0 - 0.1 * k), 15.0, t.key);
-                self.ui.icon(Icon::Plus, q.mid(), 24.0, t.soft);
-                self.ui.unclip();
-                if click { self.shop = 1; self.sheet(Sheet::Shop); }
+                let pick = self.strip("patterns", rect(r.x, r.y, r.w, 46.0), 0, &list, band.map(|b| b.1));
                 if let Some(p) = pick {
                     self.remember();
                     // Next to the others, where there is room.
                     let taken: Vec<f32> = self.shown.coat.layers.iter().filter_map(|l| if let Layer::Band { at, .. } = l { Some(*at) } else { None }).collect();
-                    let at = [0.5, 0.25, 0.75, 0.38, 0.62, 0.12, 0.88].into_iter().max_by(|a: &f32, b: &f32| { let d = |v: f32| taken.iter().map(|t| (t - v).abs()).fold(0.6, f32::min); (d(*a) + 0.001 * (1.0 - (a - 0.5).abs())).total_cmp(&(d(*b) + 0.001 * (1.0 - (b - 0.5).abs()))) }).unwrap();
-                    let hue = match self.shown.coat.base { Some(b) if b.distance(self.hue) < 0.15 => Hue::new(*self.save.pigments.iter().max_by(|x, y| Hue::new(**x).distance(b).total_cmp(&Hue::new(**y).distance(b))).unwrap()), _ => self.hue };
+                    let at = roomy(&taken);
+                    let hue = self.contrast();
                     if taken.len() < 9 { self.alter(false, |w| w.coat.layers.push(Layer::Band { pattern: p, hue, at, width: if p < 2 { 0.08 } else { 0.14 }, count: 12 })); }
-                    self.band = Some(self.shown.coat.layers.len() - 1);
+                    self.band = self.last_of();
                     self.squash.v += 2.0;
                     self.ui.cue(Cue::Stamp);
                 } else if let Some((i, _, hue, width, count)) = band {
@@ -1341,7 +1477,7 @@ impl App {
                     if self.ui.key(id("bin"), rect(r.x + r.w - 40.0, r.y + 56.0, 40.0, 40.0), Icon::Bin, t.key, t.main) {
                         self.remember();
                         self.alter(false, |w| { w.coat.layers.remove(i); });
-                        self.band = self.shown.coat.layers.iter().rposition(|l| matches!(l, Layer::Band { .. }));
+                        self.band = self.last_of();
                         self.ui.cue(Cue::Close);
                     } else {
                         let y = r.y + 106.0;
@@ -1350,11 +1486,46 @@ impl App {
                     }
                 }
             }
+            Tool::Tattoo => {
+                let list = self.save.tattoos.clone();
+                let now = self.band.and_then(|i| match self.shown.coat.layers.get(i) { Some(Layer::Tattoo { kind, hue, size, turn, times, .. }) => Some((i, *kind, *hue, *size, *turn, *times)), _ => None });
+                if let Some(kind) = self.strip("tattoos", rect(r.x, r.y, r.w, 46.0), 1, &list, now.map(|n| n.1)) {
+                    self.remember();
+                    let hue = self.contrast();
+                    // In the middle of the side which faces the player.
+                    let (o, d) = self.view().ray(self.ui.spring_at(id("aside")), 0.0);
+                    let front = (-self.angle / TAU).rem_euclid(1.0);
+                    let at = [scene::touch(&self.shown, vec3(0.0, o.y, o.z), vec3(0.0, d.y, d.z), self.table(), self.angle).map_or(front, |h| h.1 / TAU).rem_euclid(1.0), 0.5];
+                    if self.shown.coat.layers.iter().filter(|l| matches!(l, Layer::Tattoo { .. })).count() < 12 {
+                        self.alter(false, |w| w.coat.layers.push(Layer::Tattoo { kind, hue, at, size: 0.34, turn: 0.0, times: 1 }));
+                        self.band = self.last_of();
+                        self.squash.v += 2.0;
+                        self.ui.cue(Cue::Stamp);
+                    } else { self.ui.cue(Cue::Refuse); }
+                } else if let Some((i, _, hue, size, turn, times)) = now {
+                    let edit = |a: &mut App, f: &mut dyn FnMut(&mut Hue, &mut f32, &mut f32, &mut u8)| a.alter(false, |w| if let Some(Layer::Tattoo { hue, size, turn, times, .. }) = w.coat.layers.get_mut(i) { f(hue, size, turn, times) });
+                    if let Some(Some(c)) = self.swatches("inkhue", rect(r.x, r.y + 58.0, r.w - 50.0, 36.0), Some(hue.id), false) { self.remember(); self.hue = Hue::new(c); edit(self, &mut |h, _, _, _| *h = Hue::new(c)); }
+                    if self.ui.key(id("bin"), rect(r.x + r.w - 40.0, r.y + 56.0, 40.0, 40.0), Icon::Bin, t.key, t.main) {
+                        self.remember();
+                        self.alter(false, |w| { w.coat.layers.remove(i); });
+                        self.band = self.last_of();
+                        self.ui.cue(Cue::Close);
+                    } else {
+                        let third = (r.w - 28.0) / 3.0;
+                        let cell = |k: usize| rect(r.x + (third + 14.0) * k as f32, r.y + 106.0, third, 40.0);
+                        if let Some(v) = self.slide(g, "t_size", cell(0), "size", (size - 0.08) / 0.82, 0) { edit(self, &mut |_, s, _, _| *s = 0.08 + v * 0.82); }
+                        if let Some(v) = self.slide(g, "t_turn", cell(1), "turn", turn / TAU + 0.5, 0) { let v = if (v - 0.5).abs() < 0.03 { 0.0 } else { v - 0.5 }; edit(self, &mut |_, _, t, _| *t = v * TAU); }
+                        if let Some(v) = self.slide(g, "t_count", cell(2), "count", (times as f32 - 1.0) / 11.0, 11) { edit(self, &mut |_, _, _, c| *c = (1.0 + v * 11.0).round() as u8); }
+                    }
+                } else { self.hint(g, r, "tattoo_hint"); }
+            }
             Tool::Brush => {
                 if let Some(Some(i)) = self.swatches("brushhue", rect(r.x, r.y + 2.0, r.w, 42.0), Some(self.hue.id), false) { self.hue = Hue::new(i); }
                 if let Some(v) = self.tone(g, "brushtone", rect(r.x, r.y + 56.0, r.w, 40.0), self.hue) { self.hue.tint = v; }
                 let v = self.brush;
-                if let Some(v) = self.ui.slider(&g.gl, id("brush"), rect(r.x, r.y + 104.0, r.w, 40.0), self.lang.t("size"), v, 0, None) { self.brush = v; }
+                if let Some(v) = self.ui.slider(&g.gl, id("brush"), rect(r.x, r.y + 104.0, half, 40.0), self.lang.t("size"), v, 0, None) { self.brush = v; }
+                let n = (self.repeat as f32 - 1.0) / 11.0;
+                if let Some(v) = self.ui.slider(&g.gl, id("repeat"), rect(r.x + half + 18.0, r.y + 104.0, half, 40.0), self.lang.t("count"), n, 11, None) { self.repeat = (1.0 + v * 11.0).round() as u8; }
             }
             Tool::Finish => {
                 let list = self.save.finishes.clone();
@@ -1374,11 +1545,116 @@ impl App {
                         self.ui.icon(Icon::Shop, k.mid(), 30.0, t.gold);
                     }
                     if click {
-                        if owned { self.remember(); self.alter(false, |w| w.coat.finish = i as u8); self.ui.cue(Cue::Dip); self.squash.v += 1.5; } else { self.shop = 2; self.sheet(Sheet::Shop); }
+                        if owned { self.remember(); self.alter(false, |w| w.coat.finish = i as u8); self.ui.cue(Cue::Dip); self.squash.v += 1.5; } else { self.shop = 3; self.sheet(Sheet::Shop); }
                     }
                 }
             }
         }
+    }
+
+    /// Colours for parts of the wall only.
+    fn zones(&mut self, g: &mut Gfx, r: Rect) {
+        let t = self.ui.theme;
+        let half = (r.w - 18.0) * 0.5;
+        let now = self.band.and_then(|i| match self.shown.coat.layers.get(i) { Some(Layer::Zone { hue, soft, .. }) => Some((i, *hue, *soft)), _ => None });
+        let row = rect(r.x, r.y + 47.0, if now.is_some() { r.w - 100.0 } else { r.w }, 42.0);
+        let mut new = None;
+        if let Some(Some(c)) = self.swatches("zonehue", row, now.map(|n| n.1.id), false) {
+            match now {
+                Some((i, ..)) => { self.remember(); self.alter(false, |w| if let Some(Layer::Zone { hue, .. }) = w.coat.layers.get_mut(i) { *hue = Hue::new(c) }); }
+                None => new = Some(Hue::new(c)),
+            }
+        }
+        if let Some((i, hue, soft)) = now {
+            if self.ui.key(id("zone_more"), rect(r.x + r.w - 88.0, r.y + 48.0, 40.0, 40.0), Icon::Plus, t.key, t.ink) { new = Some(self.contrast()); }
+            if self.ui.key(id("bin"), rect(r.x + r.w - 40.0, r.y + 48.0, 40.0, 40.0), Icon::Bin, t.key, t.main) {
+                self.remember();
+                self.alter(false, |w| { w.coat.layers.remove(i); });
+                self.band = self.last_of();
+                self.ui.cue(Cue::Close);
+                return;
+            }
+            let edit = |a: &mut App, f: &mut dyn FnMut(&mut Hue, &mut f32)| a.alter(false, |w| if let Some(Layer::Zone { hue, soft, .. }) = w.coat.layers.get_mut(i) { f(hue, soft) });
+            if let Some(v) = self.tone(g, "zonetone", rect(r.x, r.y + 104.0, half, 40.0), hue) { edit(self, &mut |h, _| h.tint = v); }
+            if let Some(v) = self.slide(g, "zonesoft", rect(r.x + half + 18.0, r.y + 104.0, half, 40.0), "soft", soft, 0) { edit(self, &mut |_, s| *s = v); }
+        } else { self.hint(g, r, "zone_hint"); }
+        if let Some(hue) = new {
+            // The part which is covered least.
+            let bare = |a: f32, b: f32| (0..20).filter(|i| { let v = a + (b - a) * *i as f32 / 19.0; !self.shown.coat.layers.iter().any(|l| matches!(l, Layer::Zone { from, to, .. } if (*from..*to).contains(&v))) }).count();
+            let (from, to) = [(0.0, 0.3), (0.72, 1.0), (0.42, 0.6), (0.3, 0.42), (0.6, 0.72)].into_iter().rev().max_by_key(|z| bare(z.0, z.1)).unwrap();
+            if self.shown.coat.layers.iter().filter(|l| l.zone()).count() < 8 {
+                self.remember();
+                self.alter(false, |w| w.coat.layers.push(Layer::Zone { hue, from, to, soft: 0.0 }));
+                self.band = self.last_of();
+                self.squash.v += 1.5;
+                self.ui.cue(Cue::Dip);
+                if self.teaching("l_zone") { self.learn("l_zone"); }
+            } else { self.ui.cue(Cue::Refuse); }
+        }
+    }
+
+    /// What to do where nothing has been chosen yet.
+    fn hint(&mut self, g: &mut Gfx, r: Rect, s: &'static str) {
+        let t = self.ui.theme;
+        self.ui.paragraph(&g.gl, self.lang.t(s), rect(r.x + 4.0, r.y + 98.0, r.w - 8.0, 0.0), 14.0, Face::Text, Align::Left, t.soft);
+    }
+
+    /// A colour which can be seen on the vase: the last one, or the most different.
+    fn contrast(&self) -> Hue {
+        match self.shown.coat.base {
+            Some(b) if b.distance(self.hue) < 0.15 => Hue::new(*self.save.pigments.iter().max_by(|x, y| Hue::new(**x).distance(b).total_cmp(&Hue::new(**y).distance(b))).unwrap()),
+            _ => self.hue,
+        }
+    }
+
+    /// Row of patterns, tattoos or reliefs. Returns the one which was tapped.
+    fn strip(&mut self, name: &'static str, r: Rect, kind: usize, list: &[u8], on: Option<u8>) -> Option<u8> {
+        let t = self.ui.theme;
+        let step = r.h + 6.0;
+        let off = self.ui.scroll(id(name), r, (list.len() + 1) as f32 * step - 6.0 - r.w, 0);
+        self.ui.clip(r.grow(5.0));
+        let mut out = None;
+        for (i, p) in list.iter().enumerate() {
+            let q = rect(r.x + step * i as f32 - off, r.y, r.h, r.h);
+            if q.x > r.x + r.w + 9.0 || q.x + q.w < r.x - 9.0 { continue }
+            let (k, click) = self.ui.press(id(name) ^ (*p as u64 + 1) << 8, q);
+            let here = on == Some(*p);
+            self.ui.slab(q.scale(1.0 - 0.1 * k), 14.0, if here { t.accent } else { t.key });
+            let ink = if here { t.on_accent } else { t.ink };
+            let q = q.scale(0.84 - 0.08 * k);
+            match kind { 0 => self.ui.pattern(*p, q, ink), 1 => self.ui.tattoo(*p, q, ink), _ => self.ui.relief(*p, q, ink) }
+            if click { out = Some(*p); }
+        }
+        let q = rect(r.x + step * list.len() as f32 - off, r.y, r.h, r.h);
+        let (k, click) = self.ui.press(id(name) ^ 0xFFE00, q);
+        self.ui.slab(q.scale(1.0 - 0.1 * k), 14.0, t.key);
+        self.ui.icon(Icon::Plus, q.mid(), 24.0, t.soft);
+        self.ui.unclip();
+        if click { self.shop = [1, 2, 4][kind]; self.sheet(Sheet::Shop); }
+        out
+    }
+
+    /// Ready outlines to begin with.
+    fn forms(&mut self, g: &mut Gfx, r: Rect) -> Option<usize> {
+        let t = self.ui.theme;
+        let wide = r.h * 0.84;
+        let step = wide + 8.0;
+        let n = vase::FORMS.len();
+        let off = self.ui.scroll(id("formstrip"), r, n as f32 * step - 8.0 - r.w, 0);
+        self.ui.clip(rect(r.x - 6.0, r.y - 4.0, r.w + 12.0, r.h + 8.0));
+        let mut out = None;
+        for i in 0..n {
+            let q = rect(r.x + step * i as f32 - off, r.y, wide, r.h);
+            if q.x > r.x + r.w + 9.0 || q.x + q.w < r.x - 9.0 { continue }
+            let (k, click) = self.ui.press(id("form") ^ (i as u64 + 1) << 8, q);
+            self.ui.slab(q.scale(1.0 - 0.06 * k), 16.0, t.key);
+            let m = q.mid();
+            let s = r.h * (0.98 - 0.06 * k);
+            self.thumb(g, rect(m[0] - s * 0.5, m[1] - s * 0.5, s, s), 4 + i / 8, (i % 8) as u8);
+            if click { out = Some(i); }
+        }
+        self.ui.unclip();
+        out
     }
 
     /// Little pictures of handles, feet and so on.
@@ -1401,50 +1677,70 @@ impl App {
         self.ui.slab(q.scale(1.0 - 0.08 * k), 17.0, t.key);
         self.ui.icon(Icon::Plus, q.mid(), 26.0, t.soft);
         self.ui.unclip();
-        if click { self.shop = 3; self.sheet(Sheet::Shop); }
+        if click { self.shop = 5; self.sheet(Sheet::Shop); }
         out
     }
 
     fn thumb(&mut self, g: &mut Gfx, r: Rect, kind: usize, p: u8) {
         if let Some(c) = &g.thumbs {
-            let (x, y) = (p as f32 / 8.0, kind as f32 / 4.0);
-            self.ui.image(c.t, r, [x, y, x + 1.0 / 8.0, y + 1.0 / 4.0]);
+            let (x, y) = (p as f32 / 8.0, kind as f32 / 6.0);
+            self.ui.image(c.t, r, [x, y, x + 1.0 / 8.0, y + 1.0 / 6.0]);
         }
     }
 
-    fn kiln_panel(&mut self, g: &mut Gfx) {
+    /// Hours pass while the vase is in the kiln, which nobody sees.
+    fn clock(&mut self, g: &mut Gfx) {
         let t = self.ui.theme;
-        let (x, w) = self.column();
-        let e = if self.out { 1.0 - ease(self.kiln / 0.3) } else { ease((self.since - 0.6) / 0.5) };
-        let h = 206.0;
-        self.ui.alpha = e;
-        self.ui.shift = [0.0, 90.0 * (1.0 - e)];
-        let r = rect(x, self.ui.h - h - 12.0 - self.ui.safe[3], w, h);
-        self.ui.shadow(r, 34.0, 24.0, 0.4);
-        self.ui.slab(r, 34.0, t.panel);
-        let toast = self.look.toast;
-        // From dough over gold to coal.
-        let bar = rect(x + 26.0, r.y + 60.0, w - 52.0, 20.0);
-        self.ui.gradient(bar, 26, |k| {
-            let c = Look { fired: 2.0, toast: k * 2.0, ..Look::DONE }.clay();
-            [c.x.sqrt(), c.y.sqrt(), c.z.sqrt(), 1.0]
-        });
-        self.ui.slab(rect(bar.x + bar.w * 0.44, bar.y - 6.0, bar.w * 0.12, bar.h + 12.0), 8.0, t.gold);
-        let px = bar.x + bar.w * (toast * 0.5).clamp(0.0, 1.0);
-        let ready = (0.88..=1.12).contains(&toast);
-        let hop = if ready { (self.ui.time * 9.0).sin().abs() * 5.0 } else { 0.0 };
-        let ball = rect(px - 17.0, bar.y - 7.0 - hop, 34.0, 34.0);
-        self.ui.shadow(ball, 17.0, 8.0, 0.4);
-        self.ui.slab(ball, 17.0, t.panel);
-        self.ui.icon(Icon::Vase, ball.mid(), 23.0, if ready { t.gold } else { t.main });
-        let s = self.lang.t(if toast <= 0.0 { "heating" } else if toast > 1.12 { "burnt" } else { "golden" });
-        self.ui.label(&g.gl, s, r.mid()[0], r.y + 27.0, 16.0, w - 40.0, Face::Head, Align::Center, t.ink);
-        let live = toast > 0.05 && !self.out;
-        let pulse = if ready { 1.0 + 0.025 * (self.ui.time * 9.0).sin() } else { 1.0 };
-        let b = rect(x + 26.0, r.y + h - 88.0, w - 52.0, 66.0).scale(pulse);
-        let (back, ink) = if live { (if ready { t.gold } else { t.main }, if ready { rgb(0x3A2A12) } else { t.on_main }) } else { (t.key, t.soft) };
-        if self.ui.button(&g.gl, id("take"), b, Some(Icon::Hand), self.lang.t("take"), back, ink) { if live { self.take_out() } else { self.ui.cue(Cue::Refuse) } }
-        (self.ui.alpha, self.ui.shift) = (1.0, [0.0; 2]);
+        let [begin, ring, _] = App::BAKING;
+        let come = ease((self.kiln - begin * 0.35) / 0.55);
+        let leave = ease((self.kiln - ring - 0.05) / 0.35);
+        let k = come * (1.0 - leave);
+        if k <= 0.003 { return }
+        let (w, h) = (self.ui.w, self.ui.h);
+        self.ui.alpha = k;
+        self.ui.flat(rect(0.0, 0.0, w, h), 0.0, [0.10, 0.06, 0.03, 0.22]);
+        // It rings with its whole body.
+        let shake = if self.kiln > ring { (self.ui.time * 70.0).sin() * 5.0 * (1.0 - leave) } else { 0.0 };
+        let m = [w * 0.5 + shake, h * 0.42];
+        let r = (w * 0.27).min(118.0) * (0.75 + 0.25 * come + 0.10 * leave);
+        let round = |r: f32| rect(m[0] - r, m[1] - r, r * 2.0, r * 2.0);
+        self.ui.shadow(round(r + 9.0), r + 9.0, 34.0, 0.45);
+        self.ui.slab(round(r + 9.0), r + 9.0, t.gold);
+        self.ui.slab(round(r + 5.0), r + 5.0, mix(t.gold, [0.0, 0.0, 0.0, 1.0], 0.28));
+        self.ui.flat(round(r), r, t.panel);
+        self.ui.ring(m, r - 5.0, 1.2, 0.0, 1.0, fade(t.ink, 0.18));
+        // How far it is.
+        let done = ((self.kiln - begin * 0.5) / (ring - begin * 0.5)).clamp(0.0, 1.0);
+        self.ui.ring(m, r - 11.0, 3.5, 0.0, done, t.main);
+        for i in 0..60 {
+            let a = TAU * i as f32 / 60.0;
+            let big = i % 5 == 0;
+            let (s, c) = (a.sin(), -a.cos());
+            let (o, n) = (r - 19.0, if big { 11.0 } else { 4.0 });
+            self.ui.line([m[0] + s * o, m[1] + c * o], [m[0] + s * (o - n), m[1] + c * (o - n)], if big { 2.6 } else { 1.2 }, fade(t.ink, if big { 0.85 } else { 0.35 }));
+        }
+        let turn = self.turns.fract();
+        // The long hand leaves a trace when it is quick.
+        let far = self.haste();
+        for i in 0..10 {
+            let a = (turn - i as f32 * 0.012 * far) * TAU;
+            if i > 0 && far < 0.05 { break }
+            let (s, c) = (a.sin(), -a.cos());
+            let c2 = fade(t.ink, if i == 0 { 1.0 } else { 0.16 * far * (1.0 - i as f32 / 10.0) });
+            self.ui.line([m[0] - s * r * 0.14, m[1] - c * r * 0.14], [m[0] + s * r * 0.66, m[1] + c * r * 0.66], 4.0, c2);
+        }
+        let a = (self.turns / 12.0).fract() * TAU;
+        self.ui.line([m[0] - a.sin() * r * 0.10, m[1] + a.cos() * r * 0.10], [m[0] + a.sin() * r * 0.42, m[1] - a.cos() * r * 0.42], 6.0, t.ink);
+        self.ui.flat(rect(m[0] - 7.0, m[1] - 7.0, 14.0, 14.0), 7.0, t.main);
+        self.ui.flat(rect(m[0] - 2.5, m[1] - 2.5, 5.0, 5.0), 2.5, t.panel);
+        let s = self.lang.t("baking");
+        let sw = self.ui.width(s, 18.0, Face::Head) + 72.0;
+        let b = rect(w * 0.5 - sw * 0.5, m[1] + r + 38.0, sw, 46.0);
+        self.ui.shadow(b, 16.0, 12.0, 0.25);
+        self.ui.slab(b, 16.0, t.panel);
+        self.ui.icon(Icon::Flame, [b.x + 25.0, b.mid()[1]], 26.0 + 2.0 * (self.ui.time * 9.0).sin(), t.main);
+        self.ui.text(&g.gl, s, b.x + 46.0, b.mid()[1], 18.0, Face::Head, Align::Left, t.ink);
+        self.ui.alpha = 1.0;
     }
 
     fn result(&mut self, g: &mut Gfx) {
@@ -1457,8 +1753,8 @@ impl App {
         self.ui.alpha = e;
         self.ui.shift = [0.0, 90.0 * (1.0 - e)];
         let r = rect(x, self.ui.h - h - 12.0 - self.ui.safe[3], w, h);
-        self.ui.shadow(r, 34.0, 24.0, 0.35);
-        self.ui.slab(r, 34.0, t.panel);
+        self.ui.shadow(r, 26.0, 24.0, 0.28);
+        self.ui.slab(r, 26.0, t.panel);
         let stars = s.stars();
         for i in 0..5u32 {
             let due = self.since > 0.5 + 0.22 * i as f32;
@@ -1472,9 +1768,9 @@ impl App {
         }
         let verdict = self.lang.t(["v1", "v2", "v3", "v4", "v5"][stars as usize - 1]);
         self.ui.label(&g.gl, verdict, r.mid()[0], r.y + 62.0, 22.0, w - 40.0, Face::Head, Align::Center, t.ink);
-        self.person(o.who as usize, [x + 58.0, r.y + 124.0], 72.0);
+        self.person(&g.gl, o.who as usize, [x + 58.0, r.y + 126.0], 64.0);
         self.ui.label(&g.gl, self.lang.t(NAMES[o.who as usize]), x + 58.0, r.y + 180.0, 13.0, 96.0, Face::Head, Align::Center, t.soft);
-        for (i, (l, v)) in [("r_shape", s.shape), ("r_parts", s.parts), ("r_color", s.color), ("r_pattern", s.pattern), ("r_baking", s.baking)].into_iter().enumerate() {
+        for (i, (l, v)) in [("r_shape", s.shape), ("r_parts", s.parts), ("r_color", s.color), ("r_pattern", s.pattern)].into_iter().enumerate() {
             let y = r.y + 96.0 + 23.0 * i as f32;
             let left = x + 118.0;
             self.ui.label(&g.gl, self.lang.t(l), left, y, 13.5, 84.0, Face::Text, Align::Left, t.ink);
@@ -1518,10 +1814,10 @@ impl App {
             let up = if me == who && bids > 0 { 14.0 } else { 0.0 };
             let up = self.ui.spring(id("up") ^ (seat as u64) << 8, up, BOUNCY);
             let m = [x + w * (i as f32 + 0.5) / n as f32, r.y - 18.0 - up - hop.abs().min(26.0)];
-            self.person(me, m, 58.0);
+            self.person(&g.gl, me, m, 50.0);
         }
-        self.ui.shadow(r, 34.0, 24.0, 0.35);
-        self.ui.slab(r, 34.0, t.panel);
+        self.ui.shadow(r, 26.0, 24.0, 0.28);
+        self.ui.slab(r, 26.0, t.panel);
         let line = match self.sold {
             Some(_) => self.lang.t("sold").to_owned(),
             None if bids == 0 => self.lang.t("no_bids").to_owned(),
@@ -1564,7 +1860,7 @@ impl App {
         let (x, w) = self.column();
         let top = self.ui.safe[1] + 40.0;
         let tall = self.ui.h - top;
-        let h = match which { Sheet::Settings => 500.0f32, Sheet::Languages => 490.0, Sheet::Shop => tall, Sheet::Wish => 470.0, _ => 226.0 }.min(tall) + self.ui.safe[3];
+        let h = match which { Sheet::Settings => 568.0f32, Sheet::Languages => 490.0, Sheet::Shop => tall, Sheet::Wish => 470.0, _ => 226.0 }.min(tall) + self.ui.safe[3];
         // A drag at the top pulls the sheet away.
         let handle = id("handle") | 1 << 41;
         let y0 = self.ui.h - h;
@@ -1607,8 +1903,9 @@ impl App {
                     // Which colours it takes, as a hint for the palette.
                     let c = &o.vase.coat;
                     let mut l: Vec<Hue> = [c.base, c.fade, c.accent].into_iter().flatten().collect();
-                    for q in &c.layers { if let Layer::Band { hue, .. } = q { l.push(*hue) } }
-                    l.dedup();
+                    l.extend(c.layers.iter().map(Layer::hue));
+                    let mut seen = Vec::new();
+                    l.retain(|h| { let new = !seen.contains(&h.id); seen.push(h.id); new });
                     let s = self.lang.t(FINISH[c.finish as usize]);
                     let sw = self.ui.width(s, 15.0, Face::Head);
                     let mut x = body.mid()[0] - (l.len() as f32 * 34.0 + sw + 10.0) * 0.5;
@@ -1633,8 +1930,10 @@ impl App {
         if self.ui.key(id("close"), rect(r.x + r.w - 42.0, r.y, 42.0, 42.0), Icon::Close, t.key, t.ink) { return self.sheet(Sheet::None) }
         let items = [(Some(Icon::Sun), self.lang.t("light")), (Some(Icon::Moon), self.lang.t("dark"))];
         let seg = rect(r.x, r.y + 56.0, r.w, 54.0);
-        if self.ui.choice(&g.gl, id("theme"), seg, &items, usize::from(self.save.dark)).is_some() { self.flip = Some([self.ui.p.at[0], self.ui.p.at[1]]); }
-        let y = r.y + 126.0;
+        if self.ui.choice(&g.gl, id("theme"), seg, &items, usize::from(self.save.dark)).is_some() { self.flip = Some((self.ui.p.at, false)); }
+        let items = [(Some(Icon::Tree), self.lang.t("nature")), (Some(Icon::House), self.lang.t("workshop"))];
+        if self.ui.choice(&g.gl, id("place"), rect(r.x, r.y + 118.0, r.w, 54.0), &items, usize::from(self.save.indoors)).is_some() { self.flip = Some((self.ui.p.at, true)); }
+        let y = r.y + 186.0;
         let half = (r.w - 18.0) * 0.5;
         for (i, (icon, s)) in [(Icon::Note, "music"), (Icon::Sound, "sound")].into_iter().enumerate() {
             let q = rect(r.x + (half + 18.0) * i as f32, y, half, 40.0);
@@ -1642,7 +1941,7 @@ impl App {
             self.ui.icon(icon, [q.x + 13.0, q.y + 24.0], 27.0, t.accent);
             if let Some(v) = self.ui.slider(&g.gl, id("volume") ^ (i as u64) << 8, rect(q.x + 34.0, q.y, q.w - 34.0, 40.0), self.lang.t(s), v, 0, None) { if i == 0 { self.save.music = v } else { self.save.sound = v } }
         }
-        let mut y = r.y + 184.0;
+        let mut y = r.y + 244.0;
         // Rows which open something.
         let name = LANGS[self.lang.at].1;
         let rows = [(Icon::Globe, "language", 0), (Icon::Shake, "haptics", 1), (Icon::Finger, "again", 2)];
@@ -1702,19 +2001,21 @@ impl App {
 
     fn shop(&mut self, g: &mut Gfx, r: Rect) {
         let t = self.ui.theme;
-        self.ui.label(&g.gl, self.lang.t("shop"), r.x, r.y + 21.0, 27.0, r.w - 170.0, Face::Head, Align::Left, t.ink);
+        self.ui.label(&g.gl, self.lang.t(SHELVES[self.shop.min(5)].1), r.x, r.y + 21.0, 27.0, r.w - 170.0, Face::Head, Align::Left, t.ink);
         if self.ui.key(id("close"), rect(r.x + r.w - 42.0, r.y, 42.0, 42.0), Icon::Close, t.key, t.ink) { self.learn("l_shop"); return self.sheet(Sheet::None) }
         let s = format!("{}", self.coins.round() as u32);
         let cw = self.ui.width(&s, 18.0, Face::Head);
         self.ui.text(&g.gl, &s, r.x + r.w - 56.0, r.y + 21.0, 18.0, Face::Head, Align::Right, t.ink);
         self.ui.icon(Icon::Coin, [r.x + r.w - 72.0 - cw, r.y + 21.0], 26.0, t.gold);
-        let items = ["color", "pattern", "finish", "parts"].map(|p| (None, self.lang.t(p)));
-        if let Some(i) = self.ui.choice(&g.gl, id("shoptab"), rect(r.x, r.y + 56.0, r.w, 42.0), &items, self.shop) { self.shop = i; self.ui.set(id("shopin"), 0.0); }
+        let items = SHELVES.map(|p| (Some(p.0), ""));
+        if let Some(i) = self.ui.choice(&g.gl, id("shoptab"), rect(r.x, r.y + 54.0, r.w, 46.0), &items, self.shop) { self.shop = i; self.ui.set(id("shopin"), 0.0); }
         // Kind, number, price.
         let goods: Vec<(usize, u8, u32)> = match self.shop {
             0 => (0..PIGMENTS.len() as u8).map(|i| (0, i, price::pigment(i))).collect(),
             1 => (0..PATTERNS as u8).map(|i| (1, i, price::pattern(i))).collect(),
-            2 => (0..7).map(|i| (2, i, price::finish(i))).collect(),
+            2 => (0..tattoo::COUNT as u8).map(|i| (7, i, price::tattoo(i))).collect(),
+            3 => (0..7).map(|i| (2, i, price::finish(i))).collect(),
+            4 => (0..RELIEFS as u8).map(|i| (8, i, price::relief(i))).collect(),
             _ => (0..4).flat_map(|k| (1..PARTS[k] as u8).map(move |i| (3 + k, i, price::part(k, i)))).collect(),
         };
         let goods: Vec<_> = { let mut g = goods; g.sort_by_key(|x| self.owns(x.0, x.1)); g };
@@ -1743,6 +2044,8 @@ impl App {
                 0 => { self.ui.shadow(pic, pic.w * 0.5, 8.0, 0.25); self.ui.slab(pic, pic.w * 0.5, hue_color(Hue::new(i))); }
                 1 => self.ui.pattern(i, pic.grow(5.0), t.ink),
                 2 => self.ui.icon([Icon::Ball, Icon::Drop, Icon::Sparkle, Icon::Pattern, Icon::Coin, Icon::Moon, Icon::Star][i as usize], pic.mid(), pic.w * 0.85, t.accent),
+                7 => self.ui.tattoo(i, pic.grow(6.0), t.ink),
+                8 => self.ui.relief(i, pic.grow(4.0), t.ink),
                 _ => self.thumb(g, pic.grow(9.0), kind - 3, i),
             }
             if kind == 2 { self.ui.label(&g.gl, self.lang.t(FINISH[i as usize]), k.mid()[0], k.y + k.w * 0.80, 13.0, k.w - 12.0, Face::Head, Align::Center, t.ink); }
@@ -1759,7 +2062,7 @@ impl App {
             if click && !own {
                 if self.save.coins >= cost {
                     self.save.coins -= cost;
-                    match kind { 0 => self.save.pigments.push(i), 1 => self.save.patterns.push(i), 2 => self.save.finishes.push(i), k => self.save.parts[k - 3].push(i) }
+                    match kind { 0 => self.save.pigments.push(i), 1 => self.save.patterns.push(i), 2 => self.save.finishes.push(i), 7 => self.save.tattoos.push(i), 8 => self.save.carves.push(i), k => self.save.parts[k - 3].push(i) }
                     self.ui.cue(Cue::Coin);
                     self.ui.cue(Cue::Pop);
                     self.store = 9.0;
@@ -1775,7 +2078,7 @@ impl App {
     }
 
     fn owns(&self, kind: usize, i: u8) -> bool {
-        match kind { 0 => self.save.pigments.contains(&i), 1 => self.save.patterns.contains(&i), 2 => self.save.finishes.contains(&i), k => self.save.parts[k - 3].contains(&i) }
+        match kind { 0 => self.save.pigments.contains(&i), 1 => self.save.patterns.contains(&i), 2 => self.save.finishes.contains(&i), 7 => self.save.tattoos.contains(&i), 8 => self.save.carves.contains(&i), k => self.save.parts[k - 3].contains(&i) }
     }
 
     // Lessons on the screen ----------------------------------------------------
@@ -1788,17 +2091,17 @@ impl App {
         let (x, w) = self.column();
         let panel = self.ui.h - 260.0 - self.ui.safe[3];
         let time = self.ui.time;
-        // Where the clay finger points, and how it moves.
+        // Where the finger points, and how it moves.
         let mid = [self.ui.w * (0.5 + 0.5 * self.ui.spring_at(id("aside"))), panel * 0.62];
         let tab = |i: f32, n: f32| [x + 10.0 + (w - 20.0) * (i + 0.5) / n, panel + 200.0];
         let (point, way): ([f32; 2], [f32; 2]) = match l {
             "l_wheel" => ([mid[0] + 62.0, mid[1]], [30.0, 0.0]),
             "l_wish" => { let r = self.wish_card(); (r.mid(), [0.0, 0.0]) }
-            "l_form" => (if self.tool == Tool::Form { [x + w * 0.70, panel + 60.0] } else { tab(3.0, 5.0) }, if self.tool == Tool::Form { [26.0, 0.0] } else { [0.0; 2] }),
+            "l_form" => (if self.tool == Tool::Form { [x + w * 0.62, panel + 112.0] } else { tab(3.0, 6.0) }, if self.tool == Tool::Form { [26.0, 0.0] } else { [0.0; 2] }),
             "l_kiln" | "l_give" => (self.next_key(150.0, panel).mid(), [0.0; 2]),
-            "l_take" => ([mid[0], self.ui.h - 60.0 - self.ui.safe[3]], [0.0; 2]),
-            "l_color" => (if self.tool == Tool::Color { [x + 130.0, panel + 82.0] } else { tab(0.0, 4.0) }, [0.0; 2]),
-            "l_pattern" => (if self.tool == Tool::Pattern { if self.band.is_some() { mid } else { [x + 145.0, panel + 40.0] } } else { tab(1.0, 4.0) }, if self.band.is_some() && self.tool == Tool::Pattern { [0.0, 34.0] } else { [0.0; 2] }),
+            "l_zone" => (if self.tool == Tool::Color { [x + 18.0 + (w - 36.0) * 0.375, panel + 30.0] } else { tab(0.0, 5.0) }, [0.0; 2]),
+            "l_color" => (if self.tool == Tool::Color { [x + 130.0, panel + 82.0] } else { tab(0.0, 5.0) }, [0.0; 2]),
+            "l_pattern" => (if self.tool == Tool::Pattern { if self.band.is_some() { mid } else { [x + 145.0, panel + 40.0] } } else { tab(1.0, 5.0) }, if self.band.is_some() && self.tool == Tool::Pattern { [0.0, 34.0] } else { [0.0; 2] }),
             "l_spin" => ([self.ui.w * 0.5, panel - 96.0], [60.0, 0.0]),
             _ => ([mid[0], self.ui.h * 0.42], [0.0; 2]),
         };
@@ -1807,15 +2110,14 @@ impl App {
         let lines = self.ui.wrap(s, 14.5, Face::Text, bw - 28.0).len() as f32;
         let bh = lines * 19.5 + 62.0;
         // Beside the wish, above the vase.
-        let by = if l == "l_shop" { self.ui.h * 0.5 } else if l == "l_take" { self.ui.safe[1] + 40.0 } else { self.ui.safe[1] + 66.0 };
-        let bx = if l == "l_shop" || l == "l_take" { (self.ui.w - bw) * 0.5 } else { x + w - bw };
+        let by = if l == "l_shop" { self.ui.h * 0.5 } else { self.ui.safe[1] + 66.0 };
+        let bx = if l == "l_shop" { (self.ui.w - bw) * 0.5 } else { x + w - bw };
         self.ui.alpha = k;
-        let float = (time * 1.6).sin() * 2.0;
-        self.ui.shift = [0.0, -16.0 * (1.0 - k) + float];
+        self.ui.shift = [0.0, -16.0 * (1.0 - k)];
         let b = rect(bx, by, bw, bh);
         self.ui.live = true;
-        self.ui.shadow(b, 24.0, 20.0, 0.4);
-        self.ui.slab(b, 24.0, t.accent);
+        self.ui.shadow(b, 18.0, 20.0, 0.4);
+        self.ui.slab(b, 18.0, t.accent);
         self.ui.paragraph(&g.gl, s, rect(b.x + 14.0, b.y + 12.0, b.w - 28.0, 0.0), 14.5, Face::Text, Align::Left, t.on_accent);
         let next = rect(b.x + b.w - 112.0, b.y + b.h - 44.0, 100.0, 34.0);
         // The finger may lie over the vase, so the bubble asks first.
@@ -1844,18 +2146,23 @@ impl App {
         if self.remesh || self.repaint { g.main.canvas.shape(&self.shown); }
         if self.remesh { g.main.shape(&g.gl, &self.shown); }
         if self.repaint { g.main.canvas.redraw(&self.shown.coat); }
+        // Relief takes longer, so a moving finger does not ask for it in every frame.
+        self.cut_wait -= self.ui.dt;
+        if self.recut && self.cut_wait <= 0.0 {
+            g.main.canvas.carve(&self.shown.carve);
+            self.recut = false;
+            self.cut_wait = if g.scene.good { 0.03 } else { 0.12 };
+        }
         (self.remesh, self.repaint) = (false, false);
         let wish = if self.screen == Screen::Work { self.save.work.as_ref().and_then(|w| w.order.as_ref()).map(|o| o.vase.clone()) } else { None };
         if let Some(v) = &wish {
             if self.rewish {
-                g.wish.canvas.shape(v);
-                g.wish.canvas.redraw(&v.coat);
-                g.wish.shape(&g.gl, v);
+                g.wish.dress(&g.gl, v);
                 self.rewish = false;
             }
             self.portrait(g, v);
         }
-        if g.thumbs.is_none() && (self.tool == Tool::Parts || self.sheet == Sheet::Shop) { self.draw_thumbs(g); }
+        if g.thumbs.is_none() && (matches!(self.tool, Tool::Parts | Tool::Form) || self.sheet == Sheet::Shop) { self.draw_thumbs(g); }
         let view = self.view();
         let gl = &g.gl;
         unsafe {
@@ -1867,13 +2174,13 @@ impl App {
         }
         // Behind the closed curtain there is nothing to see.
         if self.screen != Screen::Intro || self.since > 2.0 || self.frames < 3 {
-            g.scene.draw(gl, &view);
+            g.scene.draw(gl, &view, (w, h), to, &mut g.life, self.soft);
+            g.scene.turning(gl, &view, self.angle);
             let at = self.table();
-            let k = self.squash.x.clamp(-0.4, 0.4);
-            let shade = (1.0 - self.travel.x * 5.0).clamp(0.0, 1.0) * 0.62;
+            let k = self.squash.x.clamp(-0.4, 0.4) * 0.22;
+            let shade = (1.0 - self.lift.x * 3.0).clamp(0.0, 1.0) * 0.62;
             if shade > 0.01 { g.scene.shadow(gl, &view, vec3(0.0, room::TABLE, 0.0), self.shown.r[0].max(0.05), shade); }
             g.scene.vase(gl, &view, &mut g.main, &self.shown, &self.look, turn(at, self.angle), [1.0 + k, 1.0 - k * 0.5], 0.0);
-            g.scene.haze(gl, &view);
         }
         self.ui.end(gl);
     }
@@ -1898,7 +2205,7 @@ impl App {
     }
 
     fn draw_thumbs(&mut self, g: &mut Gfx) {
-        let Some(c) = Target::new(&g.gl, 2048, 1024) else { return };
+        let Some(c) = Target::new(&g.gl, 2048, 1536) else { return };
         unsafe {
             g.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c.fbo));
             g.gl.clear_color(0.0, 0.0, 0.0, 0.0);
@@ -1913,15 +2220,21 @@ impl App {
                 v.parts[k] = i;
                 v.coat.accent = Some(Hue::new(2));
                 v.coat.base = Some(Hue { id: 0, tint: -0.08 });
-                m.canvas.shape(&v);
-                m.canvas.redraw(&v.coat);
-                m.shape(&g.gl, &v);
+                m.dress(&g.gl, &v);
                 unsafe { g.gl.viewport(i as i32 * 256, k as i32 * 256, 256, 256) };
                 // Close to what matters.
                 let (y, far) = [(0.20, 1.35), (0.22, 0.95), (0.06, 0.95), (0.36, 0.95)][k];
                 let view = View { eye: vec3(0.0, room::TABLE + y + 0.26, far), at: vec3(0.0, room::TABLE + y, 0.0), fov: 0.42, aspect: 1.0, shift: [0.0; 2] };
                 g.scene.vase(&g.gl, &view, &mut m, &v, &Look::DONE, turn(vec3(0.0, room::TABLE, 0.0), if k == 0 && i == 3 { 0.5 } else { 0.0 }), [1.0; 2], 0.0);
             }
+        }
+        for i in 0..vase::FORMS.len() {
+            let mut v = Vase::lump();
+            v.form(i);
+            m.dress(&g.gl, &v);
+            unsafe { g.gl.viewport((i % 8) as i32 * 256, (4 + i / 8) as i32 * 256, 256, 256) };
+            let view = View { eye: vec3(0.0, room::TABLE + 0.42, 1.85), at: vec3(0.0, room::TABLE + v.height * 0.5 + 0.005, 0.0), fov: 0.42, aspect: 1.0, shift: [0.0; 2] };
+            g.scene.vase(&g.gl, &view, &mut m, &v, &Look { print: 0.35, ..Look::RAW }, turn(vec3(0.0, room::TABLE, 0.0), 0.0), [1.0; 2], 0.0);
         }
         c.smooth(&g.gl);
         g.thumbs = Some(c);
@@ -1935,16 +2248,20 @@ impl App {
             a.save.pigments = (0..PIGMENTS.len() as u8).collect();
             a.save.patterns = (0..PATTERNS as u8).collect();
             a.save.finishes = (0..7).collect();
+            a.save.tattoos = (0..tattoo::COUNT as u8).collect();
+            a.save.carves = (0..RELIEFS as u8).collect();
             a.save.parts = PARTS.map(|n| (0..n as u8).collect());
         };
         let (what, extra) = what.split_once(':').unwrap_or((what, ""));
         if what != "lesson" && what != "story" { self.save.lesson = (1 << LESSONS.len()) - 1; }
         if extra.contains("rich") { all(self); self.save.coins = 640; self.save.done = 9; self.save.orders.clear(); for _ in 0..3 { let o = Order::random(&mut self.rng, &self.save); self.save.orders.push(o); } }
+        if extra.contains("cat") { self.cat = Some(extra.contains("sits")); }
+        if extra.contains("indoors") { self.save.indoors = true; if let Some(g) = &mut self.gfx { g.scene.place = Place::Workshop; } }
         let order = self.save.orders.first().cloned();
         match what {
             "intro" => return,
             "story" => self.screen = Screen::Story(0),
-            "home" => self.go(Screen::Home),
+            "home" => { self.save.done += extra.chars().find_map(|c| c.to_digit(10)).unwrap_or(0); self.go(Screen::Home) }
             "orders" => self.go(Screen::Orders),
             "empty" => { self.save.orders.clear(); self.save.wait = 90.0; self.go(Screen::Orders); }
             "shop" => { self.go(Screen::Home); self.shop = extra.chars().find_map(|c| c.to_digit(10)).unwrap_or(0) as usize; self.sheet(Sheet::Shop); }
@@ -1956,18 +2273,22 @@ impl App {
                 let i = extra.chars().find_map(|c| c.to_digit(10)).unwrap_or(0) as usize;
                 if what == "wish" { self.sheet(Sheet::Wish); }
                 if matches!(what, "work" | "lesson") {
-                    self.tool = SHAPING[i % 5].0;
-                    if extra.contains("rich") { let v = order.clone().unwrap().vase; self.alter(true, |w| { w.r = v.r; w.height = v.height; w.sides = v.sides; w.facet = v.facet; w.twist = v.twist; w.parts = v.parts; }); }
+                    self.lift.x = 0.0;
+                    self.tool = SHAPING[i % 6].0;
+                    if extra.contains("rich") { let v = order.clone().unwrap().vase; self.alter(true, |w| { w.r = v.r; w.height = v.height; w.sides = v.sides; w.facet = v.facet; w.twist = v.twist; w.parts = v.parts; w.carve = v.carve; }); self.recut = true; }
+                    self.band = self.last_of();
                 }
-                if what == "kiln" { self.start_baking(); }
+                if what == "kiln" { self.lift.x = 0.0; self.start_baking(); }
                 if matches!(what, "paint" | "result" | "auction") {
                     let mut v = order.unwrap().vase;
                     if what == "paint" && !extra.contains("done") { v.coat = Default::default(); }
                     let w = self.save.work.as_mut().unwrap();
-                    (w.vase, w.stage, w.toast) = (v, Stage::Paint, 1.0);
+                    (w.vase, w.stage) = (v, Stage::Paint);
+                    self.lift.x = 0.0;
                     self.show_work();
-                    self.tool = PAINTING[i % 4].0;
-                    if self.tool == Tool::Pattern { self.band = self.shown.coat.layers.iter().rposition(|l| matches!(l, Layer::Band { .. })); }
+                    self.tool = PAINTING[i % 5].0;
+                    if extra.contains("zone") { self.layer_of_color = 1; }
+                    self.band = self.last_of();
                     if what != "paint" { self.hand_over(); }
                 }
             }
@@ -1996,11 +2317,9 @@ impl App {
         v.coat.base = Some(base);
         v.coat.finish = 2;
         v.coat.layers = vec![Layer::Band { pattern: 0, hue: mark, at: 0.60, width: 0.05, count: 12 }, Layer::Band { pattern: 3, hue: mark, at: 0.38, width: 0.16, count: 10 }];
-        g.main.canvas.shape(&v);
-        g.main.canvas.redraw(&v.coat);
-        g.main.shape(&g.gl, &v);
+        g.main.dress(&g.gl, &v);
         let (w, h) = self.size;
-        let c = if dark { [0.12, 0.20, 0.19] } else { [0.95, 0.83, 0.62] };
+        let c = if dark { [0.165, 0.137, 0.114] } else { [0.918, 0.851, 0.753] };
         unsafe {
             g.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             g.gl.viewport(0, 0, w, h);
@@ -2018,9 +2337,12 @@ impl App {
     pub fn state(&self) -> (Screen, Sheet, Option<Stage>, u32) {
         (self.screen, self.sheet, self.stage(), self.save.coins)
     }
-    pub fn toast(&self) -> f32 {
-        self.look.toast
-    }
+}
+
+/// Where on the wall is most room next to what is there already.
+fn roomy(taken: &[f32]) -> f32 {
+    let room = |v: f32| taken.iter().map(|t| (t - v).abs()).fold(0.6, f32::min) + 0.001 * (1.0 - (v - 0.5).abs());
+    [0.5, 0.25, 0.75, 0.38, 0.62, 0.12, 0.88].into_iter().max_by(|a: &f32, b: &f32| room(*a).total_cmp(&room(*b))).unwrap()
 }
 
 const NAMES: [&str; PEOPLE] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"];

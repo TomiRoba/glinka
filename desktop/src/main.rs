@@ -8,6 +8,7 @@
 //!   --drag   .5,.4,.7,.4   and leaves the finger there
 //!   --plain  as on slow devices,  --icon light|dark  draws the icon,  --seed 5
 //! glinka --wav out.wav 60      writes that many seconds of music
+//! glinka --atlas out.png       writes all icons, patterns and tattoos
 //! ```
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -15,7 +16,7 @@ mod update;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use glinka_core::app::{App, Touch, Update};
-use glinka_core::audio::Audio;
+use glinka_core::audio::{Air, Audio};
 use glinka_core::glow::{self, HasContext};
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version};
@@ -185,7 +186,7 @@ impl Shell {
         self.app.frame(dt);
         {
             let mut s = self.sound.lock().unwrap();
-            s.set(self.app.save.music, self.app.save.sound, self.app.fire());
+            s.set(self.app.save.music, self.app.save.sound, self.app.air());
             self.app.ui.cues.drain(..).for_each(|c| s.cue(c));
         }
         self.store();
@@ -272,7 +273,7 @@ impl ApplicationHandler for Shell {
 
 fn wav(path: &str, seconds: usize) {
     let mut a = Audio::new(44100);
-    a.set(0.8, 0.8, 0.0);
+    a.set(0.8, 0.8, Air::Meadow);
     let mut out = vec![0i16; 44100 * 2 * seconds];
     out.chunks_mut(2048).for_each(|c| a.fill(c));
     let bytes = (out.len() * 2) as u32;
@@ -297,6 +298,12 @@ fn main() {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+    if let Some(p) = get("--atlas") {
+        let (w, h, px) = glinka_core::icons::sheet();
+        let mut e = png::Encoder::new(std::fs::File::create(p).expect("file"), w as u32, h as u32);
+        e.set_color(png::ColorType::Rgba);
+        return e.write_header().unwrap().write_image_data(&px).unwrap();
+    }
     if let Some(p) = get("--wav") { return wav(&p, args.last().and_then(|n| n.parse().ok()).unwrap_or(60)); }
     let file = if get("--shot").is_some() { None } else { get("--save").map(PathBuf::from).or_else(file) };
     let mut save = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();

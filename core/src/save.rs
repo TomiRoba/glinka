@@ -1,13 +1,15 @@
 //! Text form of everything that is kept between games: lines of `key=value`.
 
 use crate::order::{Order, Stage};
-use crate::paint::{Coat, Hue, Layer, FINISHES, PATTERNS, PIGMENTS};
+use crate::paint::{Carve, Coat, Hue, Layer, FINISHES, PATTERNS, PIGMENTS, RELIEFS};
 use crate::vase::{Vase, MAX_H, MAX_R, MIN_H, MIN_R, PARTS, RINGS, SIDES};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Save {
     pub lang: String,
     pub dark: bool,
+    /// Works indoors instead of in the meadow.
+    pub indoors: bool,
     pub music: f32,
     pub sound: f32,
     pub haptics: bool,
@@ -23,6 +25,8 @@ pub struct Save {
     pub patterns: Vec<u8>,
     pub finishes: Vec<u8>,
     pub parts: [Vec<u8>; 4],
+    pub tattoos: Vec<u8>,
+    pub carves: Vec<u8>,
     pub orders: Vec<Order>,
     /// Seconds until the next customer.
     pub wait: f32,
@@ -35,7 +39,6 @@ pub struct Work {
     pub vase: Vase,
     pub stage: Stage,
     /// 1 is golden.
-    pub toast: f32,
     pub order: Option<Order>,
 }
 
@@ -43,8 +46,9 @@ impl Default for Save {
     fn default() -> Self {
         let first = |n: usize| (0..n as u8).collect::<Vec<u8>>();
         Save {
-            lang: "en".into(), dark: false, music: 0.7, sound: 0.8, haptics: true, coins: 40, done: 0, sold: 0, stars: 0, lesson: 0, met: false,
+            lang: "en".into(), dark: false, indoors: false, music: 0.7, sound: 0.8, haptics: true, coins: 40, done: 0, sold: 0, stars: 0, lesson: 0, met: false,
             pigments: first(crate::paint::FREE_PIGMENTS), patterns: first(crate::paint::FREE_PATTERNS), finishes: first(crate::paint::FREE_FINISHES),
+            tattoos: first(crate::tattoo::FREE), carves: first(crate::paint::FREE_RELIEFS),
             parts: [vec![0, 1], vec![0], vec![0, 1], vec![0]], orders: Vec::new(), wait: 0.0, work: None,
         }
     }
@@ -86,7 +90,7 @@ fn put_hue(o: &mut Vec<u8>, h: Option<Hue>) {
 }
 
 pub fn vase_text(v: &Vase) -> String {
-    let mut o = vec![1u8];
+    let mut o = vec![2u8];
     v.r.iter().for_each(|r| o.extend(pack(*r, MIN_R, MAX_R)));
     o.extend(pack(v.height, MIN_H, MAX_H));
     o.push(v.sides);
@@ -97,6 +101,13 @@ pub fn vase_text(v: &Vase) -> String {
     o.extend(pack(v.handle_size, 0.0, 1.0));
     o.push(u8::from(!v.dents.is_empty()));
     o.extend(v.dents.iter().map(|d| (d / 0.07 * 127.0).round() as i8 as u8));
+    o.push(v.carve.len() as u8);
+    for c in &v.carve {
+        o.extend([c.kind, c.count]);
+        o.extend(pack(c.at, 0.0, 1.0));
+        o.extend(pack(c.width, 0.0, 1.0));
+        o.extend(pack(c.depth, -1.0, 1.0));
+    }
     let c = &v.coat;
     [c.base, c.fade, c.accent].into_iter().for_each(|h| put_hue(&mut o, h));
     o.push(c.finish);
@@ -109,8 +120,19 @@ pub fn vase_text(v: &Vase) -> String {
                 o.extend(pack(*at, 0.0, 1.0));
                 o.extend(pack(*width, 0.0, 1.0));
             }
-            Layer::Stroke { hue, size, points } => {
-                o.push(1);
+            Layer::Zone { hue, from, to, soft } => {
+                o.push(2);
+                put_hue(&mut o, Some(*hue));
+                for v in [from, to, soft] { o.extend(pack(*v, 0.0, 1.0)); }
+            }
+            Layer::Tattoo { kind, hue, at, size, turn, times } => {
+                o.extend([3, *kind, *times]);
+                put_hue(&mut o, Some(*hue));
+                for v in [at[0], at[1], *size] { o.extend(pack(v, 0.0, 1.0)); }
+                o.extend(pack(*turn, -4.0, 4.0));
+            }
+            Layer::Stroke { hue, size, times, points } => {
+                o.extend([1, *times]);
                 put_hue(&mut o, Some(*hue));
                 o.extend(pack(*size, 0.0, 1.0));
                 o.extend((points.len() as u16).to_be_bytes());
@@ -123,7 +145,7 @@ pub fn vase_text(v: &Vase) -> String {
 
 pub fn read_vase(s: &str) -> Option<Vase> {
     let mut r = Reader(unhex(s), 0);
-    if r.u8()? != 1 { return None }
+    if r.u8()? != 2 { return None }
     let mut v = Vase::lump();
     for i in 0..RINGS { v.r[i] = r.f(MIN_R, MAX_R)?; }
     v.height = r.f(MIN_H, MAX_H)?;
@@ -136,18 +158,29 @@ pub fn read_vase(s: &str) -> Option<Vase> {
     if r.u8()? == 1 {
         for _ in 0..RINGS * SIDES { v.dents.push(r.u8()? as i8 as f32 / 127.0 * 0.07); }
     }
+    for _ in 0..r.u8()? {
+        let (kind, count) = (r.u8()? % RELIEFS as u8, r.u8()?.clamp(1, 60));
+        v.carve.push(Carve { kind, count, at: r.f(0.0, 1.0)?, width: r.f(0.0, 1.0)?, depth: r.f(-1.0, 1.0)? });
+    }
     let mut c = Coat { base: r.hue()?, fade: r.hue()?, accent: r.hue()?, ..Coat::default() };
     c.finish = r.u8()? % FINISHES as u8;
     for _ in 0..r.n()? {
-        if r.u8()? == 0 {
+        let what = r.u8()?;
+        if what == 0 {
             let (pattern, count) = (r.u8()? % PATTERNS as u8, r.u8()?.clamp(1, 40));
             c.layers.push(Layer::Band { pattern, count, hue: r.hue()??, at: r.f(0.0, 1.0)?, width: r.f(0.0, 1.0)? });
+        } else if what == 2 {
+            c.layers.push(Layer::Zone { hue: r.hue()??, from: r.f(0.0, 1.0)?, to: r.f(0.0, 1.0)?, soft: r.f(0.0, 1.0)? });
+        } else if what == 3 {
+            let (kind, times) = (r.u8()? % crate::tattoo::COUNT as u8, r.u8()?.clamp(1, 16));
+            c.layers.push(Layer::Tattoo { kind, times, hue: r.hue()??, at: [r.f(0.0, 1.0)?, r.f(0.0, 1.0)?], size: r.f(0.0, 1.0)?.max(0.02), turn: r.f(-4.0, 4.0)? });
         } else {
+            let times = r.u8()?.clamp(1, 16);
             let (hue, size) = (r.hue()??, r.f(0.0, 1.0)?);
             let n = r.n()?;
             let mut points = Vec::new();
             for _ in 0..n { points.push([r.f(-8.0, 8.0)?, r.f(0.0, 1.0)?]); }
-            c.layers.push(Layer::Stroke { hue, size, points });
+            c.layers.push(Layer::Stroke { hue, size, times, points });
         }
     }
     v.coat = c;
@@ -169,6 +202,7 @@ impl Save {
         let yes = |b: bool| u8::from(b).to_string();
         line("lang", self.lang.clone());
         line("dark", yes(self.dark));
+        line("indoors", yes(self.indoors));
         line("music", format!("{:.2}", self.music));
         line("sound", format!("{:.2}", self.sound));
         line("haptics", yes(self.haptics));
@@ -181,11 +215,13 @@ impl Save {
         line("pigments", hex(self.pigments.clone()));
         line("patterns", hex(self.patterns.clone()));
         line("finishes", hex(self.finishes.clone()));
+        line("tattoos", hex(self.tattoos.clone()));
+        line("carves", hex(self.carves.clone()));
         for (i, p) in self.parts.iter().enumerate() { line(["handles", "bands", "feet", "rims"][i], hex(p.clone())); }
         line("wait", format!("{:.0}", self.wait));
         for o in &self.orders { line("order", order_text(o)); }
         if let Some(w) = &self.work {
-            line("work", format!("{}|{:.3}|{}", w.stage as u8, w.toast, vase_text(&w.vase)));
+            line("work", format!("{}|{}", w.stage as u8, vase_text(&w.vase)));
             if let Some(o) = &w.order { line("for", order_text(o)); }
         }
         s
@@ -205,6 +241,7 @@ impl Save {
             match k {
                 "lang" => s.lang = v.into(),
                 "dark" => s.dark = v == "1",
+                "indoors" => s.indoors = v == "1",
                 "haptics" => s.haptics = v == "1",
                 "met" => s.met = v == "1",
                 "music" => num!(s.music),
@@ -218,6 +255,8 @@ impl Save {
                 "pigments" => s.pigments = list(v, &s.pigments, PIGMENTS.len()),
                 "patterns" => s.patterns = list(v, &s.patterns, PATTERNS),
                 "finishes" => s.finishes = list(v, &s.finishes, FINISHES),
+                "tattoos" => s.tattoos = list(v, &s.tattoos, crate::tattoo::COUNT),
+                "carves" => s.carves = list(v, &s.carves, RELIEFS),
                 "handles" => s.parts[0] = list(v, &s.parts[0], PARTS[0]),
                 "bands" => s.parts[1] = list(v, &s.parts[1], PARTS[1]),
                 "feet" => s.parts[2] = list(v, &s.parts[2], PARTS[2]),
@@ -226,7 +265,7 @@ impl Save {
                 "for" => wanted = read_order(v),
                 "work" => {
                     let mut p = v.splitn(3, '|');
-                    let mut get = || Some(Work { stage: Stage::from(p.next()?.parse::<u8>().ok()?), toast: p.next()?.parse().ok()?, vase: read_vase(p.next()?)?, order: None });
+                    let mut get = || Some(Work { stage: Stage::from(p.next()?.parse::<u8>().ok()?), vase: read_vase(p.next()?)?, order: None });
                     s.work = get();
                 }
                 _ => {}
@@ -249,10 +288,13 @@ mod tests {
         let mut rng = Rng::new(6);
         let mut s = Save { coins: 321, done: 12, met: true, lesson: 5, dark: true, wait: 30.0, ..Save::default() };
         for _ in 0..3 { let o = Order::random(&mut rng, &s); s.orders.push(o); }
-        let mut vase = Vase::random(&mut rng, &s.parts, 4);
+        let mut vase = Vase::random(&mut rng, &s.parts, &s.carves, 4);
+        vase.carve.push(Carve { kind: 5, at: 0.4, width: 0.2, count: 14, depth: -0.5 });
+        vase.coat.layers.push(Layer::Zone { hue: Hue::new(1), from: 0.1, to: 0.4, soft: 0.5 });
+        vase.coat.layers.push(Layer::Tattoo { kind: 3, hue: Hue::new(1), at: [0.3, 0.4], size: 0.2, turn: -1.0, times: 3 });
         vase.dent(0.5, 1.0, 0.03, 0.05);
-        vase.coat.layers.push(Layer::Stroke { hue: Hue { id: 2, tint: 0.5 }, size: 0.03, points: vec![[0.1, 0.2], [0.95, 0.5], [1.1, 0.6]] });
-        s.work = Some(Work { vase, stage: Stage::Paint, toast: 0.9, order: s.orders.first().cloned() });
+        vase.coat.layers.push(Layer::Stroke { hue: Hue { id: 2, tint: 0.5 }, size: 0.03, times: 2, points: vec![[0.1, 0.2], [0.95, 0.5], [1.1, 0.6]] });
+        s.work = Some(Work { vase, stage: Stage::Paint, order: s.orders.first().cloned() });
         let text = s.text();
         let r = Save::read(&text, "en");
         assert_eq!(r.text(), text);
@@ -267,7 +309,7 @@ mod tests {
         let mut rng = Rng::new(7);
         let mut s = Save::default();
         s.orders.push(Order::random(&mut rng, &s));
-        s.work = Some(Work { vase: Vase::lump(), stage: Stage::Shape, toast: 0.0, order: None });
+        s.work = Some(Work { vase: Vase::lump(), stage: Stage::Shape, order: None });
         let text = s.text();
         for i in 0..text.len() {
             if text.is_char_boundary(i) { Save::read(&text[..i], "en"); }
