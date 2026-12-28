@@ -5,10 +5,10 @@ pub struct Rng(pub u64);
 impl Rng {
     pub fn new(seed: u64) -> Rng {
         let mut r = Rng(seed ^ 0x9E37_79B9_7F4A_7C15);
-        r.next();
+        r.roll();
         r
     }
-    pub fn next(&mut self) -> u32 {
+    pub fn roll(&mut self) -> u32 {
         // splitmix64
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -18,7 +18,7 @@ impl Rng {
     }
     /// 0 up to but not including 1.
     pub fn unit(&mut self) -> f32 {
-        (self.next() >> 8) as f32 / 16_777_216.0
+        (self.roll() >> 8) as f32 / 16_777_216.0
     }
     pub fn range(&mut self, a: f32, b: f32) -> f32 {
         a + (b - a) * self.unit()

@@ -512,7 +512,7 @@ impl App {
         self.learn("l_take");
     }
 
-    fn to_kiln(&mut self) {
+    fn start_baking(&mut self) {
         if let Some(w) = &mut self.save.work { w.stage = Stage::Bake; }
         (self.kiln, self.out, self.look, self.since, self.lesson_time) = (0.0, false, Look::RAW, 0.0, 0.0);
         self.spin = 0.5;
@@ -1085,7 +1085,7 @@ impl App {
         let bw = (self.ui.width(self.lang.t(label), 17.5, Face::Head) + 76.0).clamp(140.0, 230.0);
         let next = self.next_key(bw, py);
         if self.ui.button(&g.gl, id("onward"), next, Some(icon), self.lang.t(label), t.main, t.on_main) {
-            if stage == Stage::Shape { self.to_kiln() } else { self.hand_over() }
+            if stage == Stage::Shape { self.start_baking() } else { self.hand_over() }
             (self.ui.alpha, self.ui.shift) = (1.0, [0.0; 2]);
             return;
         }
@@ -1959,7 +1959,7 @@ impl App {
                     self.tool = SHAPING[i % 5].0;
                     if extra.contains("rich") { let v = order.clone().unwrap().vase; self.alter(true, |w| { w.r = v.r; w.height = v.height; w.sides = v.sides; w.facet = v.facet; w.twist = v.twist; w.parts = v.parts; }); }
                 }
-                if what == "kiln" { self.to_kiln(); }
+                if what == "kiln" { self.start_baking(); }
                 if matches!(what, "paint" | "result" | "auction") {
                     let mut v = order.unwrap().vase;
                     if what == "paint" && !extra.contains("done") { v.coat = Default::default(); }

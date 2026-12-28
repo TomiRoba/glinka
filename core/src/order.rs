@@ -141,7 +141,7 @@ pub struct Auction {
 impl Auction {
     pub fn new(v: &Vase, toast: f32, rng: &mut Rng) -> Auction {
         let worth = (18.0 + v.effort() * 44.0) * (0.45 + 0.55 * bake_quality(toast)) * rng.range(0.85, 1.3);
-        Auction { price: (worth * 0.3) as u32 / 5 * 5 + 5, who: 0, bids: 0, worth, quiet: 0.0, next: 1.6, over: false, rng: Rng::new(rng.next() as u64) }
+        Auction { price: (worth * 0.3) as u32 / 5 * 5 + 5, who: 0, bids: 0, worth, quiet: 0.0, next: 1.6, over: false, rng: Rng::new(rng.roll() as u64) }
     }
     /// True when somebody offered more.
     pub fn tick(&mut self, dt: f32) -> bool {

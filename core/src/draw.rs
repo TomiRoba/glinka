@@ -39,7 +39,7 @@ impl Program {
     }
 
     pub fn at(&self, gl: &Gl, name: &'static str) -> Option<glow::UniformLocation> {
-        self.names.borrow_mut().entry(name).or_insert_with(|| unsafe { gl.get_uniform_location(self.id, name) }).clone()
+        *self.names.borrow_mut().entry(name).or_insert_with(|| unsafe { gl.get_uniform_location(self.id, name) })
     }
     pub fn bind(&self, gl: &Gl) {
         unsafe { gl.use_program(Some(self.id)) }

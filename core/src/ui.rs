@@ -234,7 +234,7 @@ impl Ui {
         let icons = texture(gl, w, h, 4, Some(&data), Wrap::Clamp, false);
         let mut r = crate::rng::Rng::new(1);
         // Finger marks for slabs: a few soft waves which repeat.
-        let waves: Vec<[f32; 4]> = (0..14).map(|_| [(r.below(9) as f32) - 4.0, (r.below(9) as f32) - 4.0, r.range(0.0, 6.28), r.range(0.4, 1.0)]).collect();
+        let waves: Vec<[f32; 4]> = (0..14).map(|_| [(r.below(9) as f32) - 4.0, (r.below(9) as f32) - 4.0, r.range(0.0, std::f32::consts::TAU), r.range(0.4, 1.0)]).collect();
         let n = 128;
         let hgt = |x: usize, y: usize| waves.iter().map(|w| ((w[0] * (x % n) as f32 + w[1] * (y % n) as f32) / n as f32 * std::f32::consts::TAU + w[2]).sin() * w[3]).sum::<f32>() / 7.0;
         let clay: Vec<u8> = (0..n * n).flat_map(|i| {
