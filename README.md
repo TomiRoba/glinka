@@ -41,7 +41,7 @@ python tools/build_apk.py              # Android package with a debug key; needs
 
 `desktop/src/main.rs` lists the options for screenshots. After a change of the places run `cargo run --release -p bake` and `python tools/pack_light.py`.
 
-Releases are built by [release.yml](.github/workflows/release.yml) when a tag like `v0.1.0` is pushed.
+Releases are signed on the computer which has the key: `python tools/build_apk.py --release --describe build/glinka-windows.exe`, then `gh release create`. [release.yml](.github/workflows/release.yml) does the same on GitHub when the key is stored there.
 
 ## Licence
 

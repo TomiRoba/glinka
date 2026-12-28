@@ -1,10 +1,10 @@
 name: Release
 
-# Push a tag like v0.1.0. The version in Cargo.toml has to be the same.
-# Needs the secrets KEYSTORE (the key file in base64) and KEYSTORE_PASSWORD.
+# Run it by hand on a tag like v0.1.0. The version in Cargo.toml has to be the same.
+# Needs the secrets KEYSTORE (the key file in base64) and KEYSTORE_PASSWORD. Without them
+# build on the computer with the key: tools/build_apk.py --release --describe glinka-windows.exe
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
