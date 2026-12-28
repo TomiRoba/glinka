@@ -77,7 +77,9 @@ pub fn shape_match(a: &Vase, b: &Vase) -> f32 {
     if b.dents.is_empty() && !a.dents.is_empty() {
         s -= (a.dents.iter().map(|d| d.abs()).sum::<f32>() / a.dents.len() as f32 / mean * 1.5).min(0.2);
     }
-    s.clamp(0.0, 1.0)
+    // Far away it never ends at nothing, so that every step in the right direction can be seen.
+    if s < 0.4 { s = 0.4 * ((s - 0.4) / 0.4).exp(); }
+    s.min(1.0)
 }
 
 pub fn judge(made: &Vase, want: &Vase) -> Score {
@@ -236,6 +238,25 @@ mod tests {
         // A larger mistake costs a little, never everything.
         assert!(kind(0.8) > 0.88 && kind(0.6) > 0.68 && kind(0.0) == 0.0);
         assert!((1..100).all(|i| kind(i as f32 / 100.0) >= kind((i - 1) as f32 / 100.0)));
+    }
+
+    #[test]
+    fn every_step_closer_is_seen() {
+        let mut rng = Rng::new(8);
+        for _ in 0..200 {
+            let o = Order::random(&mut rng, &Save { done: 9, ..Save::default() });
+            let lump = Vase::lump();
+            let mut last = 0.0;
+            for i in 0..=8 {
+                let t = i as f32 / 8.0;
+                let mut v = lump.clone();
+                v.height += (o.vase.height - v.height) * t;
+                for (r, to) in v.r.iter_mut().zip(o.vase.r) { *r += (to - *r) * t; }
+                let s = kind(shape_match(&v, &o.vase));
+                assert!(s > last + 0.004 || s > 0.8, "{last} {s}");
+                last = s;
+            }
+        }
     }
 
     #[test]
