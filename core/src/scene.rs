@@ -442,8 +442,76 @@ fn cells(n: usize, count: usize, seed: u64) -> Vec<(f32, f32)> {
     }).collect()
 }
 
+/// Eight by eight tiles with rounded edges and dull joints.
+fn tile_texture() -> (usize, Vec<u8>) {
+    let n = 512;
+    let mut r = Rng::new(3);
+    let look: Vec<[f32; 3]> = (0..64).map(|_| [r.range(-1.0, 1.0), r.range(-1.0, 1.0), r.range(0.93, 1.0)]).collect();
+    let fine = noise(n, 32, 3, 8);
+    let edge = |x: usize, y: usize| { let f = |v: usize| { let v = (v % 64) as f32 + 0.5; v.min(64.0 - v) }; f(x).min(f(y)) };
+    let height = |x: usize, y: usize| {
+        let l = look[(y / 64) * 8 + x / 64];
+        let e = ((edge(x, y) - 1.0) / 5.0).clamp(0.0, 1.0);
+        let e = 1.0 - (1.0 - e) * (1.0 - e);
+        e * 1.6 + e * ((x % 64) as f32 * l[0] + (y % 64) as f32 * l[1]) * 0.004 + fine[y * n + x] * 0.22
+    };
+    let nm = normals(n, height, 1.0);
+    let data: Vec<u8> = (0..n * n).flat_map(|i| {
+        let (x, y) = (i % n, i / n);
+        let j = ((edge(x, y) - 0.6) / 1.6).clamp(0.0, 1.0);
+        let shade = (0.60 + 0.19 * j) * look[(y / 64) * 8 + x / 64][2] * (0.95 + 0.1 * fine[i]);
+        [nm[i][0], nm[i][1], shade, j].map(|v| (v * 255.0) as u8)
+    }).collect();
+    (n, data)
+}
+
+/// Clay and plaster: small dents, cracks of glaze, grain.
+fn clay_texture() -> (usize, Vec<u8>, Vec<u8>) {
+    let n = 256;
+    let (a, b) = (noise(n, 6, 5, 21), noise(n, 48, 2, 33));
+    let crack = cells(n, 9, 4);
+    let nm = normals(n, |x, y| a[y * n + x] * 5.0 + b[y * n + x] * 0.7, 1.0);
+    let data: Vec<u8> = (0..n * n).flat_map(|i| {
+        let c = 1.0 - ((crack[i].1 - crack[i].0) / 0.09).clamp(0.0, 1.0);
+        [nm[i][0], nm[i][1], c, (a[i] * 0.5 + b[i] * 0.55).clamp(0.0, 1.0)].map(|v| (v * 255.0) as u8)
+    }).collect();
+    let rough = data;
+    let data: Vec<u8> = (0..n * n).flat_map(|i| [0.5 + (nm[i][0] - 0.5) * 0.35, 0.5 + (nm[i][1] - 0.5) * 0.35, 0.75 + 0.05 * a[i], 0.5 + 0.5 * b[i]].map(|v| (v * 255.0) as u8)).collect();
+    (n, rough, data)
+}
+
+/// Four planks side by side, each with its own grain and shade.
+fn wood_texture() -> (usize, Vec<u8>) {
+    let n = 512;
+    let (soft, thin) = (noise(n, 8, 3, 51), noise(n, 32, 3, 52));
+    let mut r = Rng::new(17);
+    let plank: Vec<[f32; 3]> = (0..4).map(|_| [r.range(0.94, 1.0), r.unit(), r.range(0.0, 1.0)]).collect();
+    let grain = |x: usize, y: usize| {
+        let q = plank[x / 128];
+        // Stretched along the plank, and bent a little by slow noise.
+        let y = y + (q[1] * n as f32) as usize;
+        let bend = soft[(y / 4 % n) * n + x] * 26.0;
+        let fine = thin[(y / 8 % n) * n + (x * 4 + bend as usize) % n];
+        let ring = (((x % 128) as f32 * 0.16 + bend * 0.9 + q[2] * 9.0).sin() * 0.5 + 0.5).powi(2);
+        (fine - 0.44) * 1.1 + ring * 0.22
+    };
+    let gap = |x: usize, y: usize| {
+        let v = (x % 128) as f32 + 0.5;
+        let end = ((y + (plank[x / 128][2] * n as f32) as usize) % n) as f32 + 0.5;
+        ((v.min(128.0 - v).min(end.min(n as f32 - end)) - 0.4) / 2.2).clamp(0.0, 1.0)
+    };
+    let nm = normals(n, |x, y| gap(x, y) * 0.9 + grain(x, y) * 0.12, 1.0);
+    let data: Vec<u8> = (0..n * n).flat_map(|i| {
+        let (x, y) = (i % n, i / n);
+        let (g, j) = (grain(x, y), gap(x, y));
+        let shade = (0.82 - 0.17 * g) * plank[x / 128][0] * (0.66 + 0.34 * j);
+        [nm[i][0], nm[i][1], shade, j * (0.75 - 0.5 * g)].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8)
+    }).collect();
+    (n, data)
+}
+
 /// Bark of a spruce: flat scales, longer than wide.
-fn bark_texture(gl: &Gl) -> glow::Texture {
+fn bark_texture() -> (usize, Vec<u8>) {
     let n = 512;
     let (soft, thin) = (noise(n, 6, 4, 71), noise(n, 48, 3, 72));
     let scales = cells(n, 11, 73);
@@ -455,11 +523,11 @@ fn bark_texture(gl: &Gl) -> glow::Texture {
     }).collect();
     let nm = normals(n, |x, y| look[y * n + x].0, 0.8);
     let data: Vec<u8> = (0..n * n).flat_map(|i| [nm[i][0], nm[i][1], look[i].1 * (1.0 + (nm[i][0] - 0.5) * 0.5 + (nm[i][1] - 0.5) * 0.5), 0.2].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8)).collect();
-    texture(gl, n, n, 4, Some(&data), Wrap::Repeat, true)
+    (n, data)
 }
 
 /// Whitewashed bricks.
-fn wall_texture(gl: &Gl) -> glow::Texture {
+fn wall_texture() -> (usize, Vec<u8>) {
     let n = 512;
     let (soft, thin) = (noise(n, 8, 4, 91), noise(n, 64, 2, 92));
     let mut r = Rng::new(5);
@@ -477,11 +545,11 @@ fn wall_texture(gl: &Gl) -> glow::Texture {
     }).collect();
     let nm = normals(n, |x, y| look[y * n + x].0, 0.8);
     let data: Vec<u8> = (0..n * n).flat_map(|i| [nm[i][0], nm[i][1], look[i].1 * 0.8 * (1.0 + (nm[i][0] - 0.5) * 0.35 + (nm[i][1] - 0.5) * 0.45), 0.6].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8)).collect();
-    texture(gl, n, n, 4, Some(&data), Wrap::Repeat, true)
+    (n, data)
 }
 
 /// Clouds, their light, and stars in the last colour.
-fn cloud_texture(gl: &Gl) -> glow::Texture {
+fn cloud_data() -> Vec<u8> {
     let [w, h] = nature::CLOUDS;
     let mut data: Vec<u8> = nature::clouds().iter().flat_map(|c| [(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, 0]).collect();
     let mut r = Rng::new(41);
@@ -489,74 +557,26 @@ fn cloud_texture(gl: &Gl) -> glow::Texture {
         let (x, y) = (r.below(w), r.below(h));
         data[(y * w + x) * 3 + 2] = (90.0 + 165.0 * r.unit().powi(3)) as u8;
     }
-    let t = texture(gl, w, h, 3, Some(&data), Wrap::Repeat, true);
+    data
+}
+
+fn cloud_texture(gl: &Gl, data: &[u8]) -> glow::Texture {
+    let [w, h] = nature::CLOUDS;
+    let t = texture(gl, w, h, 3, Some(data), Wrap::Repeat, true);
     unsafe { gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32); }
     t
 }
 
 impl Scene {
     pub fn new(gl: &Gl) -> Result<Scene, String> {
-        // Eight by eight tiles with rounded edges and dull joints.
-        let n = 512;
-        let mut r = Rng::new(3);
-        let look: Vec<[f32; 3]> = (0..64).map(|_| [r.range(-1.0, 1.0), r.range(-1.0, 1.0), r.range(0.93, 1.0)]).collect();
-        let fine = noise(n, 32, 3, 8);
-        let edge = |x: usize, y: usize| { let f = |v: usize| { let v = (v % 64) as f32 + 0.5; v.min(64.0 - v) }; f(x).min(f(y)) };
-        let height = |x: usize, y: usize| {
-            let l = look[(y / 64) * 8 + x / 64];
-            let e = ((edge(x, y) - 1.0) / 5.0).clamp(0.0, 1.0);
-            let e = 1.0 - (1.0 - e) * (1.0 - e);
-            e * 1.6 + e * ((x % 64) as f32 * l[0] + (y % 64) as f32 * l[1]) * 0.004 + fine[y * n + x] * 0.22
-        };
-        let nm = normals(n, height, 1.0);
-        let data: Vec<u8> = (0..n * n).flat_map(|i| {
-            let (x, y) = (i % n, i / n);
-            let j = ((edge(x, y) - 0.6) / 1.6).clamp(0.0, 1.0);
-            let shade = (0.60 + 0.19 * j) * look[(y / 64) * 8 + x / 64][2] * (0.95 + 0.1 * fine[i]);
-            [nm[i][0], nm[i][1], shade, j].map(|v| (v * 255.0) as u8)
-        }).collect();
-        let tile = texture(gl, n, n, 4, Some(&data), Wrap::Repeat, true);
-        // Clay and plaster: small dents, cracks of glaze, grain.
-        let n = 256;
-        let (a, b) = (noise(n, 6, 5, 21), noise(n, 48, 2, 33));
-        let crack = cells(n, 9, 4);
-        let nm = normals(n, |x, y| a[y * n + x] * 5.0 + b[y * n + x] * 0.7, 1.0);
-        let data: Vec<u8> = (0..n * n).flat_map(|i| {
-            let c = 1.0 - ((crack[i].1 - crack[i].0) / 0.09).clamp(0.0, 1.0);
-            [nm[i][0], nm[i][1], c, (a[i] * 0.5 + b[i] * 0.55).clamp(0.0, 1.0)].map(|v| (v * 255.0) as u8)
-        }).collect();
-        let rough = texture(gl, n, n, 4, Some(&data), Wrap::Repeat, true);
-        let data: Vec<u8> = (0..n * n).flat_map(|i| [0.5 + (nm[i][0] - 0.5) * 0.35, 0.5 + (nm[i][1] - 0.5) * 0.35, 0.75 + 0.05 * a[i], 0.5 + 0.5 * b[i]].map(|v| (v * 255.0) as u8)).collect();
-        let plaster = texture(gl, n, n, 4, Some(&data), Wrap::Repeat, true);
-        // Four planks side by side, each with its own grain and shade.
-        let n = 512;
-        let (soft, thin) = (noise(n, 8, 3, 51), noise(n, 32, 3, 52));
-        let mut r = Rng::new(17);
-        let plank: Vec<[f32; 3]> = (0..4).map(|_| [r.range(0.94, 1.0), r.unit(), r.range(0.0, 1.0)]).collect();
-        let grain = |x: usize, y: usize| {
-            let q = plank[x / 128];
-            // Stretched along the plank, and bent a little by slow noise.
-            let y = y + (q[1] * n as f32) as usize;
-            let bend = soft[(y / 4 % n) * n + x] * 26.0;
-            let fine = thin[(y / 8 % n) * n + (x * 4 + bend as usize) % n];
-            let ring = (((x % 128) as f32 * 0.16 + bend * 0.9 + q[2] * 9.0).sin() * 0.5 + 0.5).powi(2);
-            (fine - 0.44) * 1.1 + ring * 0.22
-        };
-        let gap = |x: usize, y: usize| {
-            let v = (x % 128) as f32 + 0.5;
-            let end = ((y + (plank[x / 128][2] * n as f32) as usize) % n) as f32 + 0.5;
-            ((v.min(128.0 - v).min(end.min(n as f32 - end)) - 0.4) / 2.2).clamp(0.0, 1.0)
-        };
-        let nm = normals(n, |x, y| gap(x, y) * 0.9 + grain(x, y) * 0.12, 1.0);
-        let data: Vec<u8> = (0..n * n).flat_map(|i| {
-            let (x, y) = (i % n, i / n);
-            let (g, j) = (grain(x, y), gap(x, y));
-            let shade = (0.82 - 0.17 * g) * plank[x / 128][0] * (0.66 + 0.34 * j);
-            [nm[i][0], nm[i][1], shade, j * (0.75 - 0.5 * g)].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8)
-        }).collect();
-        let wood = texture(gl, n, n, 4, Some(&data), Wrap::Repeat, true);
-        let wall = wall_texture(gl);
-        let bark = bark_texture(gl);
+        // Each takes a moment, so they are made side by side.
+        let (tile, clay, wood, wall, bark, cloud) = std::thread::scope(|s| {
+            let (a, b, c, d, e) = (s.spawn(tile_texture), s.spawn(clay_texture), s.spawn(wood_texture), s.spawn(wall_texture), s.spawn(cloud_data));
+            let bark = bark_texture();
+            (a.join().expect("tile"), b.join().expect("clay"), c.join().expect("wood"), d.join().expect("wall"), bark, e.join().expect("cloud"))
+        });
+        let make = |n: usize, d: &[u8]| texture(gl, n, n, 4, Some(d), Wrap::Repeat, true);
+        let (tile, rough, plaster, wood, wall, bark) = (make(tile.0, &tile.1), make(clay.0, &clay.1), make(clay.0, &clay.2), make(wood.0, &wood.1), make(wall.0, &wall.1), make(bark.0, &bark.1));
         // Floors are seen at a flat angle.
         unsafe {
             if gl.supported_extensions().contains("GL_EXT_texture_filter_anisotropic") {
@@ -577,7 +597,7 @@ impl Scene {
             dome: Program::new(gl, &dome, DOME_V, &format!("{TONE}{DOME_F}"), &["aP", "aU", "aC"])?,
             life: make(LIFE_V, LIFE_F, &["aP", "aN", "aC"])?,
             copy: Program::new(gl, "", FLAT_V, COPY_F, &["aP"])?,
-            blur: [None, None], built: [false; 2], moving: Buffer::new(gl), sphere: [None, None], screen, wheel: None, views: [None, None], cloud: cloud_texture(gl), far: None,
+            blur: [None, None], built: [false; 2], moving: Buffer::new(gl), sphere: [None, None], screen, wheel: None, views: [None, None], cloud: cloud_texture(gl, &cloud), far: None,
             place: Place::Meadow, drift: 0.0, tint: Vec3::ONE,
             vase: make(VASE_V, VASE_F, &["aP", "aN", "aU"])?,
             glow: Program::new(gl, "", GLOW_V, GLOW_F, &["aP", "aU", "aC"])?,

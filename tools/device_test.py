@@ -148,6 +148,26 @@ def play(d, _):
         d.tap(x * k, d.h - up * k)
         time.sleep(wait)
 
+    def stage():
+        """What the game has stored: nothing, or 0 shaping, 1 baking, 2 painting."""
+        found = re.search(r"(?:^|\n|&#10;)work=(\d)", shell(f"cat /data/data/{APP}/shared_prefs/game.xml", check=False))
+        return found and int(found[1])
+
+    def reach(wanted, seconds, act=lambda: None):
+        """Emulators without a graphics card draw a few pictures a second, so nothing here relies on the clock."""
+        end = time.time() + seconds
+        while time.time() < end:
+            if stage() == wanted:
+                return
+            act()
+            time.sleep(1)
+        d.shot("failed")
+        d.check()
+        sys.exit(f"The game did not get to stage {wanted}, but is at {stage()}")
+
+    adb("root", check=False)
+    time.sleep(3)
+    adb("wait-for-device")
     # From the touch of the icon to the first page of the story.
     shell(f"am start -n {APP}/.MainActivity")
     for i in range(8):
@@ -157,18 +177,22 @@ def play(d, _):
     if (d.out / "1-story.png").stat().st_size < 60_000:
         sys.exit("The first page looks empty")
     for _ in range(3):
-        tap(right - 95, 52)
+        tap(right - 95, 52, 4)
     d.shot("2-orders")
-    tap(d.w / k / 2, 59, 5)
+    # Leads on from a page of the story too.
+    reach(0, 60, lambda: tap(d.w / k / 2, 59, 4))
+    time.sleep(6)
+    # The first tool, in case one touch too many chose another.
+    tap(left + 35, 52)
     d.shot("3-lesson")
-    # Pulls the clay wider, then bakes it, which takes five seconds and a half.
     for up in (330, 400):
         shell(f"input swipe {d.w * .72:.0f} {d.h - up * k:.0f} {d.w * .82:.0f} {d.h - up * k:.0f} 500")
         time.sleep(1.5)
     d.shot("4-shaped")
     tap(right - 60, 297, 1)
     d.shot("5-baking")
-    time.sleep(8)
+    reach(2, 60)
+    time.sleep(6)
     d.shot("6-baked")
     tap(left + 133, 179, 3)
     d.shot("7-colored")

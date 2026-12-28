@@ -109,8 +109,12 @@ pub struct App {
     pub update: Update,
     stored: String,
     store: f32,
-    slow: f32,
+    /// Seconds and the longest picture in the time which is measured now.
+    window: f32,
+    longest: f32,
+    warm: bool,
     frames: u32,
+    drawn: u32,
     scale: f32,
     pub paused: bool,
     lesson_time: f32,
@@ -151,7 +155,7 @@ impl App {
             shown: Vase::lump(), look: Look::DONE, remesh: true, repaint: true, recut: true, cut_wait: 0.0, rewish: true, angle: 0.4, spin: 0.35,
             lift: Spring { x: 0.0, v: 0.0 }, squash: Spring { x: 0.0, v: 0.0 }, camera: [Spring { x: 0.0, v: 0.0 }; 7], tool: Tool::Wheel, hold: Hold::None, undo: Vec::new(),
             size_of: 0.4, pull_out: true, part: 0, layer_of_color: 0, band: None, ready_forms: true, hue: Hue::new(2), brush: 0.3, repeat: 1, soft: 1.0, kiln: 0.0, turns: 0.1, hurry: 1.0, cat: None, order_at: 0, auction: None, score: None, sold: None, shop: 0,
-            coins, reveal: None, flip: None, open: None, check: None, update: Update::None, store: 0.0, slow: 0.0, frames: 0, scale: 1.0, paused: false, lesson_time: 0.0, worked: 0.0,
+            coins, reveal: None, flip: None, open: None, check: None, update: Update::None, store: 0.0, window: 0.0, longest: 0.0, warm: false, frames: 0, drawn: 0, scale: 1.0, paused: false, lesson_time: 0.0, worked: 0.0,
         };
         a.show_home();
         let c = a.goal();
@@ -399,12 +403,19 @@ impl App {
 
     /// Gives up beauty before it gives up smoothness.
     fn measure(&mut self, dt: f32) {
-        self.frames += 1;
-        if self.frames < 90 || dt > 0.25 { return }
-        self.slow += ((dt - 1.0 / 60.0) - self.slow) * 0.02;
-        if self.slow > 0.0075 && self.frames > 200 {
-            self.frames = 0;
-            self.slow = 0.0;
+        self.frames = self.frames.wrapping_add(1);
+        self.drawn += 1;
+        self.window += dt;
+        self.longest = self.longest.max(dt);
+        // A few seconds are enough to know, also on devices which draw only some pictures in them.
+        if self.window < 2.5 || self.drawn < 8 { return }
+        // One hitch, as when something is loaded, does not count.
+        let mean = (self.window - self.longest) / (self.drawn - 1) as f32;
+        (self.drawn, self.window, self.longest) = (0, 0.0, 0.0);
+        // The first seconds are for loading.
+        if !std::mem::replace(&mut self.warm, true) { return }
+        for limit in [0.024, 0.045] {
+            if mean < limit { return }
             if let Some(g) = &mut self.gfx {
                 if g.scene.good { g.scene.good = false } else if self.scale > 0.6 { self.scale -= 0.15 }
             }

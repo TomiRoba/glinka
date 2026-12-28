@@ -144,6 +144,12 @@ pub fn near(lines: &[Vec<[f32; 2]>], x: f32, y: f32) -> f32 {
 }
 
 /// The same picture without a window, to look at while drawing.
+/// The finished picture. Drawing it takes seconds on a slow phone, so `tools/pack_icons.py` did it before.
+pub fn ready() -> (usize, usize, Vec<u8>) {
+    let (w, h, px) = crate::draw::decode(include_bytes!("../assets/icons.webp"));
+    (w, h, px.chunks_exact(3).flat_map(|p| [255, 255, 255, p[0]]).collect())
+}
+
 pub fn sheet() -> (usize, usize, Vec<u8>) {
     atlas(&fontdue::Font::from_bytes(include_bytes!("../assets/fonts/head.ttf").as_slice(), Default::default()).expect("font"))
 }
@@ -206,4 +212,15 @@ pub fn atlas(head: &fontdue::Font) -> (usize, usize, Vec<u8>) {
         for r in 0..CELL { out[((y + r) * w + x) * 4..][..CELL * 4].copy_from_slice(&c[r * CELL * 4..][..CELL * 4]); }
     }
     (w, h, out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_stored_picture_is_up_to_date() {
+        let (a, b) = (super::ready(), super::sheet());
+        assert_eq!((a.0, a.1), (b.0, b.1), "run tools/pack_icons.py");
+        let off = a.2.iter().zip(&b.2).skip(3).step_by(4).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+        assert!(off < 50, "{off} values differ, run tools/pack_icons.py");
+    }
 }

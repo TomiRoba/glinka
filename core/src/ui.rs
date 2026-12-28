@@ -213,7 +213,7 @@ impl Ui {
 
     pub fn attach(&mut self, gl: &Gl) -> Result<(), String> {
         let program = Program::new(gl, "", VS, FS, &["aP", "aU", "aH", "aD", "aC"])?;
-        let (w, h, data) = icons::atlas(&self.fonts[1]);
+        let (w, h, data) = icons::ready();
         let icons = texture(gl, w, h, 4, Some(&data), Wrap::Clamp, false);
         let text = texture(gl, TEXT, TEXT, 1, Some(&vec![0; TEXT * TEXT]), Wrap::Clamp, false);
         self.glyphs.clear();
