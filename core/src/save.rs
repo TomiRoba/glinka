@@ -1,7 +1,8 @@
 //! Text form of everything that is kept between games: lines of `key=value`.
 
-use crate::order::{Order, Stage};
-use crate::paint::{Carve, Coat, Hue, Layer, FINISHES, PATTERNS, PIGMENTS, RELIEFS};
+use crate::order::{Order, Stage, PEOPLE, SEASONAL, STORIES};
+use crate::kiln::{Crack, LONGEST};
+use crate::paint::{CLAYS, Carve, Coat, Hue, Layer, FINISHES, PATTERNS, PIGMENTS, RELIEFS};
 use crate::vase::{Vase, MAX_H, MAX_R, MIN_H, MIN_R, PARTS, RINGS, SIDES};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +28,15 @@ pub struct Save {
     pub parts: [Vec<u8>; 4],
     pub tattoos: Vec<u8>,
     pub carves: Vec<u8>,
+    pub clays: Vec<u8>,
+    /// Vases which are kept.
+    pub shelf: [Option<Vase>; 6],
+    /// 0 follows the calendar, then spring, summer, autumn, winter.
+    pub season: u8,
+    /// The time of the year outside now, which is not kept.
+    pub today: u8,
+    /// The last vase of the day: its day, the best result in percent, and how many days in a row.
+    pub daily: [u32; 3],
     pub orders: Vec<Order>,
     /// Seconds until the next customer.
     pub wait: f32,
@@ -48,7 +58,7 @@ impl Default for Save {
         Save {
             lang: "en".into(), dark: false, indoors: false, music: 0.7, sound: 0.8, haptics: true, coins: 40, done: 0, sold: 0, stars: 0, lesson: 0, met: false,
             pigments: first(crate::paint::FREE_PIGMENTS), patterns: first(crate::paint::FREE_PATTERNS), finishes: first(crate::paint::FREE_FINISHES),
-            tattoos: first(crate::tattoo::FREE), carves: first(crate::paint::FREE_RELIEFS),
+            tattoos: first(crate::tattoo::FREE), carves: first(crate::paint::FREE_RELIEFS), clays: vec![0], shelf: Default::default(), season: 0, today: 1, daily: [0; 3],
             parts: [vec![0, 1], vec![0], vec![0, 1], vec![0]], orders: Vec::new(), wait: 0.0, work: None,
         }
     }
@@ -90,7 +100,7 @@ fn put_hue(o: &mut Vec<u8>, h: Option<Hue>) {
 }
 
 pub fn vase_text(v: &Vase) -> String {
-    let mut o = vec![2u8];
+    let mut o = vec![3u8];
     v.r.iter().for_each(|r| o.extend(pack(*r, MIN_R, MAX_R)));
     o.extend(pack(v.height, MIN_H, MAX_H));
     o.push(v.sides);
@@ -140,12 +150,23 @@ pub fn vase_text(v: &Vase) -> String {
             }
         }
     }
+    o.push(v.clay);
+    o.push(u8::from(v.paw.is_some()));
+    if let Some(p) = v.paw { for v in p { o.extend(pack(v, 0.0, 1.0)); } }
+    o.push(v.cracks.len() as u8);
+    for c in &v.cracks {
+        o.push(c.points.len() as u8);
+        o.extend(c.gold.to_be_bytes());
+        for p in &c.points { o.extend(pack(p[0], -8.0, 8.0)); o.extend(pack(p[1], 0.0, 1.0)); }
+    }
     hex(o)
 }
 
 pub fn read_vase(s: &str) -> Option<Vase> {
     let mut r = Reader(unhex(s), 0);
-    if r.u8()? != 2 { return None }
+    // Vases of the first versions end after their colours.
+    let version = r.u8()?;
+    if !(2..=3).contains(&version) { return None }
     let mut v = Vase::lump();
     for i in 0..RINGS { v.r[i] = r.f(MIN_R, MAX_R)?; }
     v.height = r.f(MIN_H, MAX_H)?;
@@ -184,15 +205,31 @@ pub fn read_vase(s: &str) -> Option<Vase> {
         }
     }
     v.coat = c;
+    if version > 2 {
+        v.clay = r.u8()? % CLAYS as u8;
+        if r.u8()? == 1 { v.paw = Some([r.f(0.0, 1.0)?, r.f(0.0, 1.0)?]); }
+        for _ in 0..r.u8()?.min(8) {
+            let n = r.u8()? as usize;
+            let gold = u32::from_be_bytes([r.u8()?, r.u8()?, r.u8()?, r.u8()?]);
+            let mut points = Vec::new();
+            for _ in 0..n { points.push([r.f(-8.0, 8.0)?, r.f(0.0, 1.0)?]); }
+            points.truncate(LONGEST);
+            if points.len() > 1 { v.cracks.push(Crack { points, gold }); }
+        }
+    }
     Some(v)
 }
 
 fn order_text(o: &Order) -> String {
-    format!("{}|{}|{}|{}", o.who, o.story, o.pay, vase_text(&o.vase))
+    format!("{}|{}|{}|{}|{}", o.who, o.story, o.pay, vase_text(&o.vase), o.day)
 }
 fn read_order(s: &str) -> Option<Order> {
     let mut p = s.split('|');
-    Some(Order { who: p.next()?.parse().ok()?, story: p.next()?.parse().ok()?, pay: p.next()?.parse().ok()?, vase: read_vase(p.next()?)? })
+    let (who, story): (u8, u8) = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
+    Some(Order {
+        who: who % PEOPLE as u8, story: story % (STORIES + 4 * SEASONAL) as u8, pay: p.next()?.parse().ok()?, vase: read_vase(p.next()?)?,
+        day: p.next().and_then(|d| d.parse().ok()).unwrap_or(0),
+    })
 }
 
 impl Save {
@@ -217,6 +254,10 @@ impl Save {
         line("finishes", hex(self.finishes.clone()));
         line("tattoos", hex(self.tattoos.clone()));
         line("carves", hex(self.carves.clone()));
+        line("clays", hex(self.clays.clone()));
+        line("season", self.season.to_string());
+        line("daily", self.daily.map(|n| n.to_string()).join("|"));
+        for (i, v) in self.shelf.iter().enumerate() { if let Some(v) = v { line("shelf", format!("{i}|{}", vase_text(v))); } }
         for (i, p) in self.parts.iter().enumerate() { line(["handles", "bands", "feet", "rims"][i], hex(p.clone())); }
         line("wait", format!("{:.0}", self.wait));
         for o in &self.orders { line("order", order_text(o)); }
@@ -257,6 +298,10 @@ impl Save {
                 "finishes" => s.finishes = list(v, &s.finishes, FINISHES),
                 "tattoos" => s.tattoos = list(v, &s.tattoos, crate::tattoo::COUNT),
                 "carves" => s.carves = list(v, &s.carves, RELIEFS),
+                "clays" => s.clays = list(v, &s.clays, CLAYS),
+                "season" => if let Ok(n) = v.parse::<u8>() { s.season = n % 5 },
+                "daily" => for (a, b) in s.daily.iter_mut().zip(v.split('|')) { *a = b.parse().unwrap_or(0); },
+                "shelf" => if let Some((i, v)) = v.split_once('|') { if let Some(slot) = i.parse::<usize>().ok().and_then(|i| s.shelf.get_mut(i)) { *slot = read_vase(v); } },
                 "handles" => s.parts[0] = list(v, &s.parts[0], PARTS[0]),
                 "bands" => s.parts[1] = list(v, &s.parts[1], PARTS[1]),
                 "feet" => s.parts[2] = list(v, &s.parts[2], PARTS[2]),
@@ -294,14 +339,36 @@ mod tests {
         vase.coat.layers.push(Layer::Tattoo { kind: 3, hue: Hue::new(1), at: [0.3, 0.4], size: 0.2, turn: -1.0, times: 3 });
         vase.dent(0.5, 1.0, 0.03, 0.05);
         vase.coat.layers.push(Layer::Stroke { hue: Hue { id: 2, tint: 0.5 }, size: 0.03, times: 2, points: vec![[0.1, 0.2], [0.95, 0.5], [1.1, 0.6]] });
-        s.work = Some(Work { vase, stage: Stage::Paint, order: s.orders.first().cloned() });
+        (vase.clay, vase.paw) = (3, Some([0.25, 0.5]));
+        vase.cracks = crate::kiln::split(&vase, 0.1, &mut rng);
+        vase.cracks[0].gold = 0b1011;
+        (s.shelf[4], s.clays, s.season, s.daily) = (Some(vase.clone()), vec![0, 3], 4, [20_450, 97, 5]);
+        s.work = Some(Work { vase, stage: Stage::Mend, order: s.orders.first().cloned() });
         let text = s.text();
         let r = Save::read(&text, "en");
         assert_eq!(r.text(), text);
         assert_eq!((r.coins, r.orders.len(), r.dark, r.lesson), (321, 3, true, 5));
+        assert_eq!((r.season, r.daily, r.clays, r.work.as_ref().unwrap().stage), (4, [20_450, 97, 5], vec![0, 3], Stage::Mend));
+        assert!(r.shelf[4].as_ref().is_some_and(|v| v.cracks[0].gold == 0b1011 && v.clay == 3 && v.paw.is_some()) && r.shelf[0].is_none());
         let (a, b) = (r.work.unwrap().vase, s.work.unwrap().vase);
         assert_eq!(a.coat.layers.len(), b.coat.layers.len());
         assert!((a.height - b.height).abs() < 0.001 && !a.dents.is_empty());
+    }
+
+    /// Games of the versions before clay, cracks and paws go on.
+    #[test]
+    fn old_games_are_read() {
+        let mut rng = Rng::new(8);
+        for _ in 0..20 {
+            let o = Order::random(&mut rng, &Save::default());
+            let new = vase_text(&o.vase);
+            // Clay, no paw, no cracks: three bytes more than before.
+            let old = format!("02{}", &new[2..new.len() - 6]);
+            let s = Save::read(&format!("version=1\ncoins=259\norder=3|7|80|{old}\nwork=2|{old}\nfor=3|7|80|{old}"), "ru");
+            assert_eq!((s.coins, s.orders.len(), s.orders[0].day), (259, 1, 0));
+            assert_eq!(vase_text(&s.orders[0].vase), new);
+            assert_eq!(s.work.unwrap().order.unwrap().story, 7);
+        }
     }
 
     #[test]
@@ -309,6 +376,9 @@ mod tests {
         let mut rng = Rng::new(7);
         let mut s = Save::default();
         s.orders.push(Order::random(&mut rng, &s));
+        let mut v = Vase::lump();
+        v.cracks = crate::kiln::split(&v, 0.1, &mut rng);
+        s.shelf[1] = Some(v);
         s.work = Some(Work { vase: Vase::lump(), stage: Stage::Shape, order: None });
         let text = s.text();
         for i in 0..text.len() {

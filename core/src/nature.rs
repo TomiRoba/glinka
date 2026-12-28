@@ -83,3 +83,66 @@ pub fn cloud_at(d: Vec3) -> (f32, f32) {
     let (az, el) = angles(d);
     ((az / PI).rem_euclid(1.0), (el / (TAU / 6.0)).clamp(0.0, 0.999))
 }
+
+/// What the time of the year and the hour bring, each from 0 to 1.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Weather {
+    pub rain: f32,
+    /// Snow in the air, and snow which lies.
+    pub snow: f32,
+    pub cover: f32,
+    /// Leaves turn and fall.
+    pub gold: f32,
+    /// Blossoms in the wind.
+    pub petals: f32,
+    /// Warm nights with fireflies, and days with butterflies.
+    pub warm: f32,
+}
+
+/// Spring 0, summer 1, autumn 2, winter 3, from the seconds since 1970.
+pub fn season(now: u64) -> u8 {
+    // Day of the year, near enough: the length of a year is exact over centuries.
+    let day = (now as f64 / 86_400.0).rem_euclid(365.2425);
+    // The first of January was day 0; the seasons begin with March, June, September and December.
+    match day { d if d < 59.0 => 3, d if d < 151.0 => 0, d if d < 243.0 => 1, d if d < 334.0 => 2, _ => 3 }
+}
+
+/// The weather changes every few minutes, and is the same for everybody.
+pub fn weather(season: u8, now: u64) -> Weather {
+    let mut r = Rng::new(now / 420 * 31 + u64::from(season));
+    let (k, much) = (r.unit(), r.range(0.55, 1.0));
+    let w = Weather::default();
+    match season {
+        0 => if k < 0.28 { Weather { rain: much, ..w } } else { Weather { petals: much, warm: 0.7, ..w } },
+        1 => if k < 0.22 { Weather { rain: much, ..w } } else { Weather { warm: 1.0, ..w } },
+        2 => Weather { rain: if k < 0.34 { much } else { 0.0 }, gold: 1.0, ..w },
+        _ => Weather { snow: if k < 0.75 { much } else { 0.0 }, cover: 1.0, ..w },
+    }
+}
+
+impl Weather {
+    /// Goes on slowly to another one.
+    pub fn follow(&mut self, to: Weather, k: f32) {
+        for (a, b) in [(&mut self.rain, to.rain), (&mut self.snow, to.snow), (&mut self.cover, to.cover), (&mut self.gold, to.gold), (&mut self.petals, to.petals), (&mut self.warm, to.warm)] { *a += (b - *a) * k; }
+    }
+    /// How much the sky is covered.
+    pub fn grey(&self) -> f32 {
+        self.rain.max(self.snow * 0.6)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_calendar_knows_the_seasons() {
+        // Noon of 15 January, April, July, October and 28 December 2026.
+        for (t, s) in [(1_768_478_400u64, 3), (1_776_254_400, 0), (1_784_116_800, 1), (1_792_065_600, 2), (1_798_459_200, 3)] { assert_eq!(season(t), s, "{t}"); }
+        for s in 0..4 {
+            let many: Vec<Weather> = (0..400).map(|i| weather(s, i * 420)).collect();
+            assert!(many.iter().any(|w| w.grey() > 0.0) && many.iter().any(|w| w.grey() == 0.0));
+            assert!(many.iter().all(|w| (w.cover > 0.0) == (s == 3) && (w.gold > 0.0) == (s == 2) && w.rain * w.snow == 0.0));
+        }
+    }
+}

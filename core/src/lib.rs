@@ -10,6 +10,7 @@ pub mod crowd;
 pub mod guests;
 pub mod draw;
 pub mod icons;
+pub mod kiln;
 pub mod lang;
 pub mod life;
 pub mod nature;

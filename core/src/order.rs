@@ -7,22 +7,26 @@ use crate::vase::{Vase, RINGS};
 
 pub const PEOPLE: usize = 10;
 pub const STORIES: usize = 20;
+/// Stories which belong to one time of the year.
+pub const SEASONAL: usize = 2;
 pub const MAX_ORDERS: usize = 3;
 /// Seconds between customers.
 pub const PAUSE: f32 = 150.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
-pub enum Stage { Shape, Bake, Paint }
+pub enum Stage { Shape, Bake, Paint, /// Gold goes into the cracks.
+    Mend }
 
 impl From<u8> for Stage {
     fn from(v: u8) -> Stage {
-        match v { 0 => Stage::Shape, 1 => Stage::Bake, _ => Stage::Paint }
+        match v { 0 => Stage::Shape, 1 => Stage::Bake, 3 => Stage::Mend, _ => Stage::Paint }
     }
 }
 
 #[derive(Clone, PartialEq, Debug)]
-pub struct Order { pub who: u8, pub story: u8, pub pay: u32, pub vase: Vase }
+pub struct Order { pub who: u8, pub story: u8, pub pay: u32, pub vase: Vase, /// The day whose vase it is, for all players the same, or 0.
+    pub day: u32 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Score {
@@ -48,16 +52,61 @@ impl Order {
     pub fn random(rng: &mut Rng, s: &Save) -> Order {
         let level = match s.done { 0 => 0, 1..=2 => 1, 3..=5 => 2, 6..=11 => 3, _ => 4 };
         let mut vase = Vase::random(rng, &s.parts, &s.carves, level);
-        vase.coat = Coat::random(rng, &s.pigments, &s.patterns, &s.finishes, &s.tattoos, level);
+        // Often in the colours of the time of the year.
+        let fitting: Vec<u8> = s.pigments.iter().copied().filter(|p| SEASON_HUES[s.today as usize % 4].contains(p)).collect();
+        let pigments = if fitting.len() > 1 && rng.chance(0.5) { &fitting } else { &s.pigments };
+        vase.coat = Coat::random(rng, pigments, &s.patterns, &s.finishes, &s.tattoos, level);
+        if level > 0 && s.clays.len() > 1 && rng.chance(0.4) { let clay = rng.pick(&s.clays); bare(&mut vase, clay, &s.pigments); }
         // Nobody asks twice in a row for the same reason.
         let mut story = rng.below(STORIES) as u8;
         while s.orders.iter().any(|o| o.who == story % PEOPLE as u8) { story = (story + 1) % STORIES as u8; }
+        // Some come only because of the snow, the harvest or the first flowers.
+        if rng.chance(0.35) {
+            let k = (STORIES + s.today as usize % 4 * SEASONAL + rng.below(SEASONAL)) as u8;
+            if !s.orders.iter().any(|o| o.who == k % PEOPLE as u8) { story = k; }
+        }
         // Every story belongs to one person.
         let who = story % PEOPLE as u8;
         let pay = (45.0 + vase.effort() * 42.0 + level as f32 * 8.0) as u32 / 5 * 5;
-        Order { who, story, pay, vase }
+        Order { who, story, pay, vase, day: 0 }
+    }
+
+    /// The vase which all players make on one day. Whatever it needs is lent.
+    pub fn daily(day: u32) -> Order {
+        let all = |n: usize| (0..n as u8).collect::<Vec<u8>>();
+        let s = Save {
+            done: 9, pigments: all(crate::paint::PIGMENTS.len()), patterns: all(crate::paint::PATTERNS), finishes: all(crate::paint::FINISHES), tattoos: all(crate::tattoo::COUNT),
+            carves: all(crate::paint::RELIEFS), parts: crate::vase::PARTS.map(all), clays: all(crate::paint::CLAYS), today: crate::nature::season(u64::from(day) * 86_400), ..Save::default()
+        };
+        let mut rng = Rng::new(u64::from(day) * 7919 + 13);
+        let mut o = Order::random(&mut rng, &s);
+        o.pay = o.pay * 3 / 2;
+        o.day = day;
+        o
+    }
+
+    /// Whether a paw in the clay delights this customer.
+    pub fn loves_cats(&self) -> bool {
+        matches!(self.who, 0 | 2 | 5 | 6 | 9)
     }
 }
+
+/// Leaves the clay to be seen between the patterns.
+fn bare(v: &mut Vase, clay: u8, pigments: &[u8]) {
+    v.clay = clay;
+    (v.coat.base, v.coat.fade, v.coat.finish) = (None, None, 1);
+    let wall = crate::paint::clay_rgb(clay);
+    let far = |h: Hue| difference(h.rgb(), wall);
+    // What could hardly be seen on this clay gets the colour which can be seen best.
+    let best = Hue::new(pigments.iter().copied().max_by(|a, b| far(Hue::new(*a)).total_cmp(&far(Hue::new(*b)))).unwrap_or(0));
+    for l in &mut v.coat.layers {
+        let (Layer::Band { hue, .. } | Layer::Stroke { hue, .. } | Layer::Zone { hue, .. } | Layer::Tattoo { hue, .. }) = l;
+        if far(*hue) < 0.22 { *hue = best; }
+    }
+}
+
+/// Pigments people like in spring, summer, autumn and winter.
+const SEASON_HUES: [&[u8]; 4] = [&[7, 8, 12, 14, 18, 26, 0], &[2, 3, 10, 16, 17, 20, 21], &[2, 3, 9, 10, 13, 22, 24], &[0, 1, 5, 6, 16, 19, 23, 27]];
 
 /// Judges like a friend: what is nearly right is right, and the rest falls off gently.
 pub fn kind(raw: f32) -> f32 {
@@ -88,7 +137,7 @@ pub fn shape_match(a: &Vase, b: &Vase) -> f32 {
 /// One thing a customer asks for besides the shape and the plain colours.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Need { /// Which of handles, band, foot and rim, and its kind.
-    Part(usize, u8), Carve(u8), Band(u8), Tattoo(u8) }
+    Part(usize, u8), Carve(u8), Band(u8), Tattoo(u8), Clay(u8) }
 
 /// From here on a wish counts as fulfilled.
 pub const DONE: f32 = 0.82;
@@ -110,7 +159,9 @@ pub fn part_needs(made: &Vase, want: &Vase) -> Vec<(Need, f32)> {
     let carves = want.carve.iter().map(|c| (Need::Carve(c.kind), made.carve.iter().map(|m| {
         (if m.kind == c.kind { 0.55 } else { 0.2 }) + 0.25 * (1.0 - ((m.at - c.at).abs() - 0.04).max(0.0) * 3.5).max(0.0) + 0.1 * (1.0 - ((m.width - c.width).abs() - 0.04).max(0.0) * 4.0).max(0.0) + if m.depth * c.depth > 0.0 { 0.1 } else { 0.0 }
     }).fold(0.0, f32::max)));
-    parts.chain(carves).collect()
+    // Red clay is what everybody begins with, only another one is asked for.
+    let clay = (want.clay != 0).then(|| (Need::Clay(want.clay), if made.clay == want.clay { 1.0 } else { 0.0 }));
+    clay.into_iter().chain(parts).chain(carves).collect()
 }
 
 /// How well one pattern or tattoo stands for a wished one.
@@ -167,13 +218,15 @@ pub fn judge(made: &Vase, want: &Vase) -> Score {
     // Compares the plain colours from the foot to the rim.
     let same = (0..24).map(|i| {
         let v = (i as f32 + 0.5) / 24.0;
-        match (a.tone(v), b.tone(v)) { (Some(p), Some(q)) => (1.0 - (difference(p, q) - 0.04).max(0.0) * 2.4).clamp(0.0, 1.0), (None, None) => 1.0, _ => 0.0 }
+        match (a.tone(v), b.tone(v)) { (Some(p), Some(q)) => (1.0 - (difference(p, q) - 0.04).max(0.0) * 2.4).clamp(0.0, 1.0), (None, None) => if made.clay == want.clay { 1.0 } else { 0.45 }, _ => 0.0 }
     }).sum::<f32>() / 24.0;
     let mut color = same * 0.7 + if a.finish == b.finish { 0.15 } else { 0.0 };
     color += 0.15 * if want.parts.iter().any(|p| *p > 0) { hue(a.accent.or(a.base), b.accent.or(b.base)) } else { 1.0 };
     let (needs, more) = pattern_needs(a, b);
     let pattern = if needs.is_empty() { 1.0 } else { (mean(&needs, 0) - more as f32 * 0.08).max(0.0) };
-    let total = kind(shape * 0.40 + parts * 0.15 + color * 0.25 + pattern * 0.20);
+    // Another clay than the wished one cannot be hidden by the rest.
+    let clay = if want.clay != 0 && made.clay != want.clay { 0.2 } else { 0.0 };
+    let total = kind(shape * 0.40 + parts * 0.15 + color * 0.25 + pattern * 0.20 - clay);
     Score { shape: kind(shape), parts: kind(parts), color: kind(color), pattern: kind(pattern), total }
 }
 
@@ -231,6 +284,7 @@ pub mod price {
     pub fn tattoo(i: u8) -> u32 { 35 + (i as u32).saturating_sub(5) * 8 }
     pub fn relief(i: u8) -> u32 { 50 + (i as u32).saturating_sub(3) * 12 }
     pub fn finish(i: u8) -> u32 { [0, 0, 60, 90, 110, 160, 240][i as usize % 7] }
+    pub fn clay(i: u8) -> u32 { [0, 120, 150, 220][i as usize % 4] }
     pub fn part(kind: usize, i: u8) -> u32 { 45 + kind as u32 * 5 + i as u32 * 16 }
 }
 
@@ -254,7 +308,34 @@ mod tests {
             for c in &v.carve { assert!(s.carves.contains(&c.kind)); }
             assert!(s.finishes.contains(&c.finish));
             for k in 0..4 { assert!(s.parts[k].contains(&v.parts[k])); }
+            assert!(s.clays.contains(&v.clay));
         }
+    }
+
+    #[test]
+    fn everybody_gets_the_same_vase_of_the_day() {
+        for day in 20_000..20_200 {
+            let o = Order::daily(day);
+            assert!(o == Order::daily(day) && o.vase != Order::daily(day + 1).vase && o.day == day);
+            assert_eq!(judge(&o.vase, &o.vase).stars(), 5);
+        }
+    }
+
+    #[test]
+    fn other_clay_is_asked_for_and_judged() {
+        let mut rng = Rng::new(11);
+        let s = Save { done: 9, clays: vec![0, 1, 2, 3], ..Save::default() };
+        let mut seen = [0; 4];
+        for _ in 0..400 {
+            let v = Order::random(&mut rng, &s).vase;
+            seen[v.clay as usize] += 1;
+            if v.clay == 0 { continue }
+            assert!(v.coat.base.is_none());
+            let mut wrong = v.clone();
+            wrong.clay = 0;
+            assert!(judge(&v, &v).total == 1.0 && judge(&wrong, &v).total < 0.93 && judge(&wrong, &v).stars() < 5);
+        }
+        assert!(seen.iter().all(|n| *n > 15), "{seen:?}");
     }
 
     #[test]

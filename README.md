@@ -8,6 +8,11 @@ You are a sculptor. Your wheel stands in the middle of a spruce forest, or in a 
 * Any shape: 16 ready forms or your own profile, up to 12 sides, twist, dents by hand, 16 carvings, handles, feet and rims
 * 28 colours in every tone, for the whole vase or only a part of it, 18 patterns, 24 tattoos, 7 glazes, and a brush
 * Huge trees which sway in the wind, light between them, birds, butterflies, fireflies, and a cat who drops in now and then
+* Seasons and weather: rain, snow, falling leaves and fireflies, with their own sounds and orders
+* Red, white, black and sparkling clay, each with its own look after the kiln
+* A vase which cracks in the kiln is mended with gold and is worth more than before
+* The cat may leave a print of its paw in the wet clay
+* A vase of the day, the same for everybody, and a shelf for the ones you would rather keep
 * Small slips are forgiven, and customers never ask for something you do not own
 * A light theme by day and a dark one by night, with an icon for each
 * 10 languages: English, Русский, Українська, 한국어, 日本語, 中文, Deutsch, Français, Español, Português
@@ -18,7 +23,7 @@ You are a sculptor. Your wheel stands in the middle of a spruce forest, or in a 
 
 ## По-русски
 
-Ты скульптор, и твой гончарный круг стоит в самой чаще елового леса. Любишь стены — в настройках есть мастерская. Заказчики приносят истории и просят вазы: раскрути глину, дай ей форму, испеки, а потом раскрась по слоям, добавь узоры и татуировки. На заработанное покупай новые. Нет заказов — лепи что хочется и неси в зал аукциона: каждый раз туда приходят и торгуются другие люди.
+Ты скульптор, и твой гончарный круг стоит в самой чаще елового леса. Любишь стены — в настройках есть мастерская. Заказчики приносят истории и просят вазы: раскрути глину, дай ей форму, испеки, а потом раскрась по слоям, добавь узоры и татуировки. На заработанное покупай новые. Нет заказов — лепи что хочется и неси в зал аукциона: каждый раз туда приходят и торгуются другие люди. Любимые вазы можно не продавать, а расставить вокруг круга. Треснувшую в печи — залить золотом. За окном меняются времена года, кот иногда оставляет след на сырой глине, а раз в день у всех игроков одна и та же ваза.
 
 ## How it is made
 

@@ -4,7 +4,7 @@
 //! and spares slow phones most of the work.
 
 use crate::draw::*;
-use crate::paint::{Canvas, SIZE};
+use crate::paint::{Canvas, CLAYS, FIRED, SIZE};
 use crate::crowd::Crowd;
 use crate::life::{Life, LifeVertex, Shapes};
 use crate::nature;
@@ -17,14 +17,16 @@ use std::f32::consts::{PI, TAU};
 
 const ROOM_V: &str = "
 attribute vec3 aP; attribute vec4 aN; attribute vec2 aT; attribute vec2 aM; attribute vec4 aC;
-uniform mat4 uVP;
-varying vec2 vT; varying vec2 vM; varying vec4 vC;
+uniform mat4 uVP; uniform float uSnow;
+varying vec2 vT; varying vec2 vM; varying vec4 vC; varying float vS;
 #ifdef HQ
 varying vec3 vP; varying vec3 vN;
 #endif
 void main() {
   gl_Position = uVP * vec4(aP, 1.0);
   vT = aT; vM = aM; vC = aC;
+  /* Snow lies on whatever faces the sky. */
+  vS = uSnow * smoothstep(0.55, 0.9, aN.y);
 #ifdef HQ
   vP = aP; vN = aN.xyz;
 #endif
@@ -37,8 +39,20 @@ vec3 show(vec3 c) { return sqrt(clamp(tone(c), 0.0, 1.0)); }
 vec3 open(vec3 c) { return c * c * RANGE; }
 ";
 
+/// The painted forest in another time of the year. `lie` is 1 for the ground.
+const SEASON: &str = "
+uniform vec4 uSeason; /* snow, autumn, clouds, how bright the place is */
+vec3 season(vec3 c, float lie) {
+  float l = dot(c, vec3(0.3, 0.6, 0.1));
+  float green = clamp((c.g * 1.06 - max(c.r, c.b)) / (c.g + 0.0005) * 4.0, 0.0, 1.0);
+  c = mix(c, l * vec3(1.75, 0.86, 0.20), uSeason.y * green * mix(0.42, 0.72, lie));
+  float k = smoothstep(0.10, 1.1, l / uSeason.w);
+  return mix(c, (l * 1.5 + uSeason.w * 0.75) * vec3(0.92, 0.98, 1.10), uSeason.x * mix(0.80 * k, 0.90, lie));
+}
+";
+
 const ROOM_F: &str = "
-varying vec2 vT; varying vec2 vM; varying vec4 vC;
+varying vec2 vT; varying vec2 vM; varying vec4 vC; varying float vS;
 uniform sampler2D uMap; uniform sampler2D uTile; uniform float uOpen; uniform vec3 uWarm;
 #ifdef HQ
 varying vec3 vP; varying vec3 vN;
@@ -51,11 +65,11 @@ void main() {
   vec3 w = normalize(vP - GROUND);
   vec2 a = vec2(atan(w.x, -w.z) / WIDE * 0.5 + 0.5, (asin(clamp(w.y, -1.0, 1.0)) - HIGH) / (LOW - HIGH));
   vec3 g = open(texture2D(uTile, a).rgb) * (0.42 + 0.68 * smoothstep(0.0, uOpen, dot(l, vec3(0.3, 0.6, 0.1))));
-  gl_FragColor = vec4(show(g + uWarm * l), 1.0);
+  gl_FragColor = vec4(show(season(g + uWarm * l, 1.0)), 1.0);
 }
 #else
   vec4 d = texture2D(uTile, vT);
-  vec3 c = vC.rgb * vC.rgb * d.b * 1.28 * l;
+  vec3 c = mix(vC.rgb * vC.rgb * d.b * 1.28, vec3(0.80, 0.86, 0.94) * (0.86 + 0.18 * d.b), vS * smoothstep(0.20, 0.42, d.b + vS * 0.2)) * l;
 #ifdef HQ
   vec3 n = normalize(vN);
   vec3 t = normalize(abs(n.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : cross(vec3(0.0, 1.0, 0.0), n));
@@ -90,7 +104,7 @@ varying vec3 vP; varying vec4 vN; varying vec2 vU;
 uniform sampler2D uPaint; uniform sampler2D uRough; uniform sampler2D uCut; uniform float uCarve; uniform samplerCube uSoft; uniform samplerCube uEnv;
 uniform vec3 uEye; uniform vec3 uClay; uniform vec4 uFlat; uniform vec3 uSun; uniform vec3 uSunDir; uniform vec3 uFill;
 uniform vec4 uFinish; /* gloss, metal, crackle, speckle */
-uniform float uPearl; uniform float uWet; uniform float uPrint; uniform vec2 uGrain; uniform vec3 uGlow; uniform vec4 uKiln; uniform float uGhost;
+uniform float uPearl; uniform float uWet; uniform float uPrint; uniform vec2 uGrain; uniform vec3 uGlow; uniform vec4 uKiln; uniform float uGhost; uniform float uMica;
 void main() {
   vec4 g = texture2D(uRough, vU * uGrain);
   vec4 h = texture2D(uRough, vU * uGrain * vec2(2.7, 0.31));
@@ -102,8 +116,13 @@ void main() {
   c = mix(c, c * 0.35, glaze * uFinish.w * smoothstep(0.72, 0.80, h.a));
   /* Glaze gathers in what was carved and is thin on the edges. */
   vec4 q = texture2D(uCut, vU) * uCarve;
+  /* Where it is deep and an edge at once, gold has been poured in; deeper than any carving is a crack. */
+  float gold = smoothstep(0.35, 0.75, min(q.a, q.b));
+  q.ba *= 1.0 - gold;
   c *= 1.0 - q.b * mix(0.42, 0.62, glaze);
+  c *= 1.0 - 0.94 * smoothstep(0.82, 0.98, q.b);
   c = mix(c, mix(c * 1.12 + 0.02, uClay * 1.1, 0.35 * glaze), q.a * 0.55);
+  c = mix(c, vec3(1.25, 0.72, 0.17), gold);
   vec3 n = normalize(vN.xyz);
   vec3 v = normalize(vP - uEye);
   if (dot(n, v) > 0.0) n = -n;
@@ -117,8 +136,8 @@ void main() {
   l += uSun * s * smoothstep(0.35, 0.8, ao);
   l += uFill * (0.25 + 0.75 * max(dot(n, vec3(-0.44, 0.38, 0.81)), 0.0)) * ao;
   l = mix(l, uKiln.rgb * (0.45 + 0.55 * ao), uKiln.a);
-  float shine = mix(uWet, uFinish.x, glaze);
-  float metal = uFinish.y * glaze;
+  float shine = mix(mix(uWet, uFinish.x, glaze), 0.80, gold);
+  float metal = mix(uFinish.y * glaze, 0.45, gold);
   float k = 1.0 - clamp(-dot(v, n), 0.0, 1.0);
   float k5 = k * k * k * k * k;
   vec3 r = reflect(v, n);
@@ -130,6 +149,12 @@ void main() {
   f += rainbow * uPearl * glaze * (0.07 + 0.25 * k);
   float hot = pow(max(dot(r, uSunDir), 0.0), 8.0 + 500.0 * shine * shine) * shine * smoothstep(0.35, 0.8, ao);
   vec3 z = c * l * (1.0 - metal) + o * f * smoothstep(0.0, 0.35, shine) + uSun * hot * (0.3 + 3.0 * shine) * mix(vec3(1.0), c, metal) + uGlow * (0.35 + 0.65 * ao) * (0.6 + 0.4 * k);
+  /* Flakes of mica, each in its own angle. */
+  if (uMica > 0.0) {
+    vec4 w = texture2D(uRough, vU * vec2(11.0, 13.0) + 0.31);
+    float f = fract(w.r * 9.0 + w.g * 13.0 + dot(v, vec3(5.0, 3.0, 4.0)));
+    z += vec3(1.0, 0.84, 0.55) * uMica * (1.0 - glaze) * (1.0 - gold) * smoothstep(0.90, 1.0, f) * smoothstep(0.50, 0.62, w.a) * (l + o) * 1.5;
+  }
   gl_FragColor = vec4(show(z), 1.0);
   if (uGhost > 0.0) gl_FragColor = vec4(show(z), 1.0) * (0.25 + 0.75 * k) * uGhost;
 }";
@@ -152,7 +177,7 @@ void main() {
   vec2 o = vec2(sin(a) + 0.45 * sin(b), 0.35 * sin(a * 1.3 + 1.0) + 0.35 * sin(b * 1.2)) * gust * 0.0042;
   o += vec2(sin(uTime * 5.3 + vU.x * 310.0 + vU.y * 170.0), sin(uTime * 4.7 + vU.y * 290.0)) * 0.0006;
   o *= m.g * m.g;
-  vec3 l = open(texture2D(uView, vU + o).rgb);
+  vec3 l = season(open(texture2D(uView, vU + o).rgb), smoothstep(-0.02, -0.14, vA.y));
   float k = texture2D(uMask, vU + o).r;
   /* Light through moving leaves flickers softly. */
   l *= 1.0 + 0.10 * m.g * sin(b * 0.7 + 2.0) * gust;
@@ -167,7 +192,7 @@ void main() {
     float face = 1.0 - 0.35 * texture2D(uCloud, d * 3.0 + 0.37).g;
     s = mix(s, vec3(2.3, 2.25, 2.0) * face, smoothstep(uMoon.z, uMoon.z * 0.93, r));
   }
-  s = mix(s, mix(uDark, uBright, c.g), c.r * 0.9);
+  s = mix(s, mix(uDark, uBright, max(c.g, 0.30 * uSeason.z)), max(c.r, uSeason.z) * 0.9);
   gl_FragColor = vec4(show(mix(s, l, k)), 1.0);
 }";
 
@@ -187,8 +212,8 @@ fn blur_shader(taps: usize) -> String {
 }
 
 const LIFE_V: &str = "
-attribute vec3 aP; attribute vec4 aN; attribute vec4 aC; uniform mat4 uVP; varying vec4 vN; varying vec3 vC; varying vec3 vP;
-void main() { vN = aN; vC = aC.rgb * aC.rgb; vP = aP; gl_Position = uVP * vec4(aP, 1.0); }";
+attribute vec3 aP; attribute vec4 aN; attribute vec4 aC; uniform mat4 uVP; uniform float uSnow; varying vec4 vN; varying vec3 vC; varying vec3 vP;
+void main() { vN = aN; vC = mix(aC.rgb * aC.rgb, vec3(0.74, 0.82, 0.92), uSnow * smoothstep(0.62, 1.0, aN.y)); vP = aP; gl_Position = uVP * vec4(aP, 1.0); }";
 const LIFE_F: &str = "
 varying vec4 vN; varying vec3 vC; varying vec3 vP;
 uniform samplerCube uSoft; uniform vec3 uSun; uniform vec3 uSunDir; uniform vec3 uEye;
@@ -293,12 +318,18 @@ impl Look {
     pub const RAW: Look = Look { fired: 0.0, toast: 0.0, heat: 0.0, kiln: 0.0, print: 1.0 };
     pub const DONE: Look = Look { fired: 2.0, toast: 1.0, heat: 0.0, kiln: 0.0, print: 0.0 };
 
-    pub fn clay(&self) -> Vec3 {
-        let wet = vec3(0.235, 0.150, 0.105);
-        let dry = vec3(0.50, 0.40, 0.31);
+    /// Colour of the wall for each kind of clay.
+    pub fn clay(&self, kind: u8) -> Vec3 {
+        const RAW: [[[f32; 3]; 2]; CLAYS] = [
+            [[0.235, 0.150, 0.105], [0.50, 0.40, 0.31]], [[0.50, 0.485, 0.45], [0.74, 0.72, 0.68]],
+            [[0.050, 0.046, 0.048], [0.13, 0.125, 0.125]], [[0.27, 0.20, 0.11], [0.52, 0.44, 0.30]],
+        ];
+        let k = kind as usize % CLAYS;
+        let [wet, dry] = RAW[k].map(Vec3::from_array);
+        let done = Vec3::from_array(FIRED[k]);
         let t = self.toast;
         // From pale dough over golden brown to coal, like cookies.
-        let baked = if t < 1.0 { dry.lerp(vec3(0.60, 0.27, 0.125), t) } else { vec3(0.60, 0.27, 0.125).lerp(vec3(0.05, 0.035, 0.03), (t - 1.0).min(1.0)) };
+        let baked = if t < 1.0 { dry.lerp(done, t) } else { done.lerp(vec3(0.05, 0.035, 0.03), (t - 1.0).min(1.0)) };
         if self.fired < 1.0 { wet.lerp(dry, self.fired) } else { dry.lerp(baked, self.fired - 1.0) }
     }
 }
@@ -358,8 +389,24 @@ impl Model {
     pub fn dress(&mut self, gl: &Gl, v: &Vase) {
         self.canvas.shape(v);
         self.canvas.redraw(&v.coat);
-        self.canvas.carve(&v.carve);
+        self.canvas.carve(v);
         self.shape(gl, v);
+    }
+    /// For a vase which only stands there: what was needed to change it is forgotten.
+    pub fn still(gl: &Gl, v: &Vase) -> Model {
+        let mut m = Model::new(gl);
+        m.dress(gl, v);
+        m.upload(gl);
+        (m.canvas, m.mesh) = (Canvas::empty(), Mesh::default());
+        m
+    }
+    pub fn free(self, gl: &Gl) {
+        unsafe {
+            gl.delete_buffer(self.buffer.v);
+            gl.delete_buffer(self.buffer.i);
+            gl.delete_texture(self.paint);
+            if let Some(t) = self.cut { gl.delete_texture(t) }
+        }
     }
     pub fn upload(&mut self, gl: &Gl) {
         if self.canvas.fresh {
@@ -443,6 +490,9 @@ pub struct Scene {
     pub drift: f32,
     /// Colour of all light, for the hours which fly by while a vase is baked.
     pub tint: Vec3,
+    pub weather: nature::Weather,
+    /// The vases of the player on their places.
+    kept: [Option<(Model, Vase)>; 6],
 }
 
 fn normals(n: usize, height: impl Fn(usize, usize) -> f32, k: f32) -> Vec<[f32; 2]> {
@@ -646,11 +696,11 @@ impl Scene {
         Ok(Scene {
             guests: None, faces: texture(gl, faces.0, faces.1, 4, Some(&faces.2), Wrap::Clamp, false), folk: None, fur: None,
             walls: [None, None], ground: None,
-            dome: Program::new(gl, &dome, DOME_V, &format!("{TONE}{DOME_F}"), &["aP", "aU", "aC"])?,
+            dome: Program::new(gl, &dome, DOME_V, &format!("{TONE}{SEASON}{DOME_F}"), &["aP", "aU", "aC"])?,
             life: make(LIFE_V, LIFE_F, &["aP", "aN", "aC"])?,
             copy: Program::new(gl, "", FLAT_V, COPY_F, &["aP"])?,
             blur: [None, None], built: [false; 3], moving: Buffer::new(gl), sphere: [None, None], screen, wheel: None, views: [None, None], cloud: cloud_texture(gl, &cloud), far: None,
-            place: Place::Meadow, drift: 0.0, tint: Vec3::ONE,
+            place: Place::Meadow, drift: 0.0, tint: Vec3::ONE, weather: Default::default(), kept: Default::default(),
             vase: make(VASE_V, VASE_F, &["aP", "aN", "aU"])?,
             glow: Program::new(gl, "", GLOW_V, GLOW_F, &["aP", "aU", "aC"])?,
             body: Vec::new(), lights: Buffer::new(gl), times: [[None, None], [None, None], [None, None]],
@@ -733,11 +783,113 @@ impl Scene {
     }
 
     fn exposure(&self) -> Vec3 {
-        self.tint * if self.night { 1.05 } else { 0.62 }
+        self.tint * if self.night { 1.05 } else { 0.62 } * (Vec3::ONE - vec3(0.34, 0.28, 0.20) * self.sky_now().grey())
+    }
+
+    /// The weather, which nobody notices in the hall.
+    fn sky_now(&self) -> nature::Weather {
+        if self.place == Place::Hall { Default::default() } else { self.weather }
+    }
+    fn season(&self, gl: &Gl, p: &Program) {
+        let w = self.sky_now();
+        p.v4(gl, "uSeason", [w.cover, w.gold, w.grey(), if self.night { 0.10 } else { 0.55 }]);
+    }
+
+    /// Puts the vases which are kept on their places, one in each frame.
+    pub fn keep(&mut self, gl: &Gl, list: &[Option<Vase>; 6]) {
+        for (have, want) in self.kept.iter_mut().zip(list) {
+            if have.as_ref().map(|h| &h.1) == want.as_ref() { continue }
+            if let Some((m, _)) = have.take() { m.free(gl); }
+            *have = want.as_ref().map(|v| (Model::still(gl, v), v.clone()));
+            return;
+        }
+    }
+
+    /// Whether all of them have been put there.
+    pub fn settled(&self, list: &[Option<Vase>; 6]) -> bool {
+        self.kept.iter().zip(list).all(|(k, v)| k.as_ref().map(|k| &k.1) == v.as_ref())
+    }
+
+    fn shelf(&mut self, gl: &Gl, view: &View) {
+        let k = match self.place { Place::Meadow => 0, Place::Workshop => 1, Place::Hall => return };
+        let mut kept = std::mem::take(&mut self.kept);
+        let m = view.matrix();
+        for (i, (at, v)) in room::SHELF[k].into_iter().zip(&mut kept).enumerate() {
+            let Some((model, v)) = v else { continue };
+            // Narrow screens do not show all of them.
+            let x = m.project_point3(at + Vec3::Y * 0.15).x;
+            if x.abs() > 1.35 { continue }
+            self.shadow(gl, view, at, v.r[0].max(0.05) * room::SHELF_SIZE, 0.55);
+            // Each shows another side.
+            let place = turn(at, i as f32 * 1.3 + 0.4) * Mat4::from_scale(Vec3::splat(room::SHELF_SIZE));
+            self.vase(gl, view, model, v, &Look::DONE, place, [1.0; 2], 0.0);
+        }
+        self.kept = kept;
+    }
+
+    /// The pictures of the kept vases, side by side: four in a row.
+    pub fn portraits(&mut self, gl: &Gl, to: &Target) {
+        let mut kept = std::mem::take(&mut self.kept);
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(to.fbo));
+            gl.viewport(0, 0, to.w, to.h);
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+        }
+        let n = to.w / 4;
+        for (i, k) in kept.iter_mut().enumerate() {
+            let Some((m, v)) = k else { continue };
+            unsafe { gl.viewport(i as i32 % 4 * n, i as i32 / 4 * n, n, n) };
+            let tall = v.foot() + v.height;
+            let mid = room::TABLE + tall * 0.5;
+            let view = View { eye: vec3(0.0, mid + 0.25, 1.75 * (tall / 0.60).max(0.85)), at: vec3(0.0, mid, 0.0), fov: 0.42, aspect: 1.0, shift: [0.0; 2] };
+            self.vase(gl, &view, m, v, &Look::DONE, turn(vec3(0.0, room::TABLE, 0.0), 0.3), [1.0; 2], 0.0);
+        }
+        self.kept = kept;
+        to.smooth(gl);
+    }
+
+    /// Rain, snow: behind everything else, or right behind the wheel.
+    fn falling(&mut self, gl: &Gl, view: &View, near: bool) {
+        let w = self.sky_now();
+        if w.grey() < 0.02 || near && self.place != Place::Meadow { return }
+        let side = (view.at - view.eye).normalize().cross(Vec3::Y).normalize();
+        let up = side.cross((view.at - view.eye).normalize());
+        // From the workshop one sees it through the window.
+        let (z0, deep) = if self.place == Place::Workshop { (room::BACK - 0.5, 3.0) } else if near { (-0.42, 0.55) } else { (-1.0, 4.5) };
+        let light = if self.night { vec3(0.20, 0.21, 0.24) } else { vec3(0.78, 0.82, 0.88) } * self.tint.max_element().min(1.0);
+        let t = self.time;
+        let mut q = Vec::new();
+        let mut r = Rng::new(if near { 71 } else { 72 });
+        let full = if near { 60.0 } else { 420.0 } * if self.good { 1.0 } else { 0.42 };
+        let wind = 0.10 + 0.07 * (t * 0.13).sin();
+        for _ in 0..(full * w.snow) as usize {
+            let (a, b, c, v) = (r.unit(), r.unit(), r.unit(), r.range(0.75, 1.3));
+            let k = (t * 0.115 * v + b).fract();
+            let p = vec3(-3.6 + 7.2 * (a + wind * 0.25 * k).fract() + 0.10 * (t * 0.8 * v + a * 40.0).sin(), 3.5 - 3.6 * k, z0 - deep * c);
+            let s = if near { 0.007 + 0.007 * r.unit() } else { 0.020 + 0.018 * r.unit() };
+            let c = [light.x, light.y, light.z, 0.85].map(|v| (v * 235.0) as u8);
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] { q.push(GlowVertex { p: (p + side * x * s + up * y * s).to_array(), u: [x, y], c }); }
+        }
+        for _ in 0..(full * 1.1 * w.rain) as usize {
+            let (a, b, c, v) = (r.unit(), r.unit(), r.unit(), r.range(0.9, 1.2));
+            let k = (t * 1.25 * v + b).fract();
+            let d = vec3(-wind * 0.55, 1.0, 0.0) * 0.20;
+            let p = vec3(-3.4 + 6.8 * a + 3.6 * wind * 0.55 * k, 3.6 - 3.8 * k, z0 - deep * c);
+            let far = 1.0 + (view.eye - p).length() * 0.35;
+            let h = side * if near { 0.0016 } else { 0.0042 } * far;
+            let c = [light.x, light.y, light.z, 0.55].map(|v| (v * if near { 150.0 } else { 175.0 }) as u8);
+            for (o, u) in [(p - h, [-1.0, 2.0]), (p + h, [1.0, 2.0]), (p + h + d, [1.0, 4.0]), (p - h + d, [-1.0, 4.0])] { q.push(GlowVertex { p: o.to_array(), u, c }); }
+        }
+        self.glows(gl, view, &q, false);
     }
 
     /// Where the light comes from and how strong it is.
     fn sun(&self) -> (Vec3, Vec3) {
+        let (dir, sun) = self.clear_sun();
+        (dir, sun * (1.0 - 0.72 * self.sky_now().grey()))
+    }
+    fn clear_sun(&self) -> (Vec3, Vec3) {
         match (self.place, self.night) {
             (Place::Meadow, false) => (nature::SUN.normalize(), nature::SUN_COLOR * 0.72),
             (Place::Meadow, true) => (vec3(-0.35, 0.62, -0.70).normalize(), vec3(0.62, 0.42, 0.22)),
@@ -772,6 +924,7 @@ impl Scene {
         p.v3(gl, "uExp", self.exposure());
         p.f(gl, "uTime", self.time);
         p.f(gl, "uDrift", self.drift.fract());
+        self.season(gl, p);
         p.v3(gl, "uDark", nature::cloud_color(0.0, self.night));
         p.v3(gl, "uBright", nature::cloud_color(1.0, self.night));
         let (a, e) = nature::angles(nature::MOON.normalize());
@@ -790,7 +943,7 @@ impl Scene {
         let kind = usize::from(self.good);
         if self.walls[kind].is_none() {
             let d = format!("#define RANGE {RANGE:.1}\n{}", if self.good { "#define HQ" } else { "" });
-            self.walls[kind] = Some(Program::new(gl, &d, ROOM_V, &format!("{TONE}{ROOM_F}"), &["aP", "aN", "aT", "aM", "aC"]).unwrap_or_else(|e| panic!("{e}")));
+            self.walls[kind] = Some(Program::new(gl, &d, ROOM_V, &format!("{TONE}{SEASON}{ROOM_F}"), &["aP", "aN", "aT", "aM", "aC"]).unwrap_or_else(|e| panic!("{e}")));
         }
         let t = self.times[self.place as usize][usize::from(self.night)].as_ref().unwrap();
         // Outdoors the reflected surroundings are far away.
@@ -803,6 +956,7 @@ impl Scene {
         p.v3(gl, "uLo", lo);
         p.v3(gl, "uHi", hi);
         p.v3(gl, "uProbe", room::VIEW_ROOM);
+        p.f(gl, "uSnow", if near || self.place != Place::Meadow { 0.0 } else { self.weather.cover });
         for (n, i) in [("uMap", 0), ("uTile", 1), ("uEnv", 3)] { p.i(gl, n, i); }
         bind(gl, 0, Some(t.map));
         bind_cube(gl, 3, Some(t.room));
@@ -816,7 +970,7 @@ impl Scene {
         if self.ground.is_none() {
             let e = nature::EYE;
             let d = format!("#define RANGE {RANGE:.1}\n#define HQ\n#define GROUND vec3({:.3}, {:.3}, {:.3})\n#define WIDE {:.4}\n#define HIGH {:.4}\n#define LOW ({:.4})", e.x, e.y, e.z, nature::WIDE, nature::HIGH, nature::LOW);
-            self.ground = Some(Program::new(gl, &d, ROOM_V, &format!("{TONE}{ROOM_F}"), &["aP", "aN", "aT", "aM", "aC"]).unwrap_or_else(|e| panic!("{e}")));
+            self.ground = Some(Program::new(gl, &d, ROOM_V, &format!("{TONE}{SEASON}{ROOM_F}"), &["aP", "aN", "aT", "aM", "aC"]).unwrap_or_else(|e| panic!("{e}")));
         }
         let p = self.ground.as_ref().unwrap();
         p.bind(gl);
@@ -824,6 +978,7 @@ impl Scene {
         p.v3(gl, "uExp", self.exposure());
         p.i(gl, "uMap", 0);
         p.i(gl, "uTile", 1);
+        self.season(gl, p);
         // Light where nothing stands in the way; at night the bulbs add theirs.
         p.f(gl, "uOpen", if self.night { 0.30 } else { 0.90 });
         p.v3(gl, "uWarm", if self.night { vec3(0.085, 0.080, 0.032) } else { Vec3::ZERO });
@@ -835,7 +990,7 @@ impl Scene {
         }
     }
 
-    fn living(&mut self, gl: &Gl, view: &View, shapes: &Shapes) {
+    fn living(&mut self, gl: &Gl, view: &View, shapes: &Shapes, snow: f32) {
         let (dir, sun) = self.sun();
         self.moving.fill(gl, &shapes.v, &shapes.i, glow::DYNAMIC_DRAW);
         let t = self.times[self.place as usize][usize::from(self.night)].as_ref().unwrap();
@@ -846,6 +1001,7 @@ impl Scene {
         p.v3(gl, "uEye", view.eye);
         p.v3(gl, "uSunDir", dir);
         p.v3(gl, "uSun", sun * if self.night { 0.35 } else if self.place != Place::Meadow { 0.22 } else { 0.8 });
+        p.f(gl, "uSnow", snow);
         p.i(gl, "uSoft", 2);
         bind_cube(gl, 2, Some(t.soft));
         self.moving.bind(gl, &LAYOUT_LIFE);
@@ -853,11 +1009,10 @@ impl Scene {
     }
 
     /// The cat, layer by layer.
-    fn furry(&mut self, gl: &Gl, view: &View, life: &Life) {
+    pub fn furry(&mut self, gl: &Gl, view: &View, b: &Shapes, comb: Vec3) {
         #[derive(Clone, Copy)]
         #[repr(C)]
         struct V(LifeVertex, [f32; 2]);
-        let b = &life.body;
         let v: Vec<V> = b.v.iter().enumerate().map(|(i, v)| V(*v, b.skin.get(i).copied().unwrap_or_default())).collect();
         self.moving.fill(gl, &v, &b.i, glow::DYNAMIC_DRAW);
         if self.fur.is_none() { self.fur = Some(Program::new(gl, &format!("#define RANGE {RANGE:.1}"), FUR_V, &format!("{TONE}{FUR_F}"), &["aP", "aN", "aC", "aT"]).unwrap_or_else(|e| panic!("{e}"))); }
@@ -870,7 +1025,7 @@ impl Scene {
         p.v3(gl, "uEye", view.eye);
         p.v3(gl, "uSunDir", dir);
         p.v3(gl, "uSun", sun * if self.night { 0.35 } else if self.place != Place::Meadow { 0.22 } else { 0.8 });
-        p.v3(gl, "uComb", life.comb());
+        p.v3(gl, "uComb", comb);
         p.i(gl, "uSoft", 2);
         bind_cube(gl, 2, Some(t.soft));
         self.moving.bind(gl, &[LAYOUT_LIFE[0], LAYOUT_LIFE[1], LAYOUT_LIFE[2], (2, glow::FLOAT, false)]);
@@ -911,7 +1066,7 @@ impl Scene {
                 gl.disable(glow::BLEND);
                 gl.depth_mask(true);
             }
-            self.living(gl, view, &crowd.rails[r]);
+            self.living(gl, view, &crowd.rails[r], 0.0);
         }
     }
 
@@ -945,8 +1100,11 @@ impl Scene {
         }
         self.solid(gl, view, false);
         if let Some(at) = life.shadow(self.place).filter(|_| self.place != Place::Hall) { self.shadow(gl, view, at, 0.10, 0.5); }
-        self.living(gl, view, &life.shapes);
-        if !life.body.i.is_empty() { self.furry(gl, view, life); }
+        self.shelf(gl, view);
+        let snow = if self.place == Place::Meadow { self.weather.cover * 0.8 } else { 0.0 };
+        self.living(gl, view, &life.shapes, snow);
+        if !life.body.i.is_empty() { self.furry(gl, view, &life.body, life.comb()); }
+        self.falling(gl, view, false);
         self.haze(gl, view);
         if let Some(f) = into {
             let q = usize::from(self.good);
@@ -979,6 +1137,7 @@ impl Scene {
                 gl.depth_mask(true);
             }
         }
+        self.falling(gl, view, true);
         if crowd.here() && self.place == Place::Hall { self.public(gl, view, crowd); }
         self.solid(gl, view, true);
     }
@@ -1022,7 +1181,9 @@ impl Scene {
             }
         };
         let t = self.time;
-        let dim = self.tint.max_element().min(1.0);
+        let w = if self.place == Place::Hall { Default::default() } else { self.weather };
+        let clear = 1.0 - 0.85 * w.grey();
+        let dim = clear * self.tint.max_element().min(1.0);
         match (self.place, self.night) {
             (Place::Hall, night) => {
                 let k = if night { 1.0 } else { 0.55 };
@@ -1041,7 +1202,7 @@ impl Scene {
                 for (i, g) in room::bulbs().enumerate() { let k = 1.0 + 0.12 * (t * 1.7 + i as f32 * 2.3).sin(); spot(g, 0.17, [0.75 * k, 0.45 * k, 0.17 * k]); spot(g, 0.60, [0.085 * k, 0.048 * k, 0.018 * k]); }
                 // Fireflies over the grass.
                 let mut r = Rng::new(15);
-                for i in 0..26 {
+                for i in 0..(44.0 * w.warm * (1.0 - w.rain)) as usize {
                     let (a, b, c, d) = (r.unit(), r.unit(), r.unit(), r.unit() * TAU);
                     let p = vec3(-3.4 + 6.8 * a + 0.5 * (t * 0.23 + d).sin(), 0.35 + 1.0 * b + 0.18 * (t * 0.41 + d * 2.0).sin(), -2.1 - 3.6 * c + 0.4 * (t * 0.17 + d).cos());
                     let k = ((t * (0.5 + 0.3 * a) + d).sin() * 1.6 - 0.35 + 0.1 * (i % 3) as f32).clamp(0.0, 1.0);
@@ -1055,7 +1216,7 @@ impl Scene {
                 for i in 0..if self.good { 34 } else { 14 } {
                     let (a, b, c) = (r.unit(), r.unit(), r.unit());
                     let p = vec3(-2.6 + 5.4 * (a + t * 0.012 * (0.5 + b)).fract(), 0.7 + 1.7 * (b + 0.10 * (t * 0.21 + i as f32).sin()), -0.9 - 3.4 * c);
-                    let k = 0.14 + 0.30 * (t * 0.7 + i as f32 * 2.0).sin().max(0.0);
+                    let k = clear * 0.14 + clear * 0.30 * (t * 0.7 + i as f32 * 2.0).sin().max(0.0);
                     spot(p, 0.014, [k, k * 0.95, k * 0.72]);
                 }
             }
@@ -1076,7 +1237,7 @@ impl Scene {
                 }
                 if self.good {
                     // Clouds pass before the sun now and then.
-                    let sun = 0.75 + 0.25 * (t * 0.11).sin();
+                    let sun = clear * (0.75 + 0.25 * (t * 0.11).sin());
                     let d = -room::SUN.normalize();
                     let [mid, half, tall] = room::WINDOW;
                     for z in room::WINDOWS {
@@ -1132,9 +1293,13 @@ impl Scene {
         p.m(gl, "uVP", &view.matrix());
         p.m(gl, "uM", &at);
         p.v4(gl, "uSquash", [squash[0], squash[1], 0.0, 0.0]);
-        p.v3(gl, "uExp", self.exposure() * if self.night { 1.15 } else { 1.0 });
+        // Its colours stay easy to see in any weather.
+        let grey = 1.0 - 0.10 * self.sky_now().grey();
+        p.v3(gl, "uExp", self.tint * if self.night { 1.05 * 1.15 } else { 0.62 } * grey);
         p.v3(gl, "uEye", view.eye);
-        p.v3(gl, "uClay", look.clay());
+        p.v3(gl, "uClay", look.clay(v.clay));
+        let clay = v.clay as usize % CLAYS;
+        p.f(gl, "uMica", if clay == 3 { 1.0 } else { 0.0 });
         p.v3(gl, "uSunDir", dir);
         p.v3(gl, "uSun", sun * (1.0 - look.kiln));
         p.v3(gl, "uFill", match (self.place, self.night) { (_, true) => vec3(0.85, 0.62, 0.42), (Place::Meadow, _) => vec3(0.50, 0.49, 0.46), _ => vec3(0.95, 0.90, 0.80) });
@@ -1142,7 +1307,7 @@ impl Scene {
         let f = [[0.12, 0.0, 0.0, 0.0, 0.0], [0.5, 0.0, 0.0, 0.0, 0.0], [0.97, 0.0, 0.0, 0.0, 0.0], [0.9, 0.0, 1.0, 0.0, 0.0], [0.6, 0.0, 0.0, 1.0, 0.0], [0.85, 0.0, 0.0, 0.0, 1.0], [0.82, 1.0, 0.0, 0.0, 0.0]][v.coat.finish as usize % 7];
         p.v4(gl, "uFinish", [f[0], f[1], f[2], f[3]]);
         p.f(gl, "uPearl", f[4]);
-        p.f(gl, "uWet", if look.fired < 1.0 { 0.42 * (1.0 - look.fired) } else { 0.0 });
+        p.f(gl, "uWet", if look.fired < 1.0 { 0.42 * (1.0 - look.fired) } else { [0.0, 0.52, 0.24, 0.20][clay] });
         p.f(gl, "uPrint", look.print);
         p.v2(gl, "uGrain", [3.0, 4.0]);
         let h = look.heat;

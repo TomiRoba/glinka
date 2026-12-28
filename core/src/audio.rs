@@ -22,6 +22,10 @@ pub enum Cue {
     Crowd(bool), Gasp, Applause,
     /// Somebody walks over the boards, louder or softer.
     Step(f32),
+    /// Fired clay bursts.
+    Crack,
+    /// Rain, cold and warmth outside, each 0 to 1.
+    Weather(f32, f32, f32),
     /// The first moment of the game.
     Hello,
 }
@@ -30,7 +34,7 @@ impl Cue {
     /// How strongly the phone should shake, 0 to 2.
     pub fn shake(self) -> u8 {
         match self {
-            Cue::Pop | Cue::Gavel | Cue::Out | Cue::Win | Cue::Refuse | Cue::Dip | Cue::Stamp | Cue::Door | Cue::Bell => 2,
+            Cue::Pop | Cue::Gavel | Cue::Out | Cue::Win | Cue::Refuse | Cue::Dip | Cue::Stamp | Cue::Door | Cue::Bell | Cue::Crack => 2,
             Cue::Tap | Cue::Toggle | Cue::Notch(_) | Cue::Star(_) | Cue::Bid(_) | Cue::Coin | Cue::Open | Cue::Tick(_) => 1,
             _ => 0,
         }
@@ -129,6 +133,10 @@ pub struct Audio {
     clap: f32,
     claps: [[f32; 3]; 5],
     room: [f32; 4],
+    /// Rain, cold and warmth now and where they go, and the filters of the rain.
+    sky: [[f32; 3]; 2],
+    rain: [f32; 3],
+    drop: f32,
     gain: f32,
     squish: f32,
     tick: bool,
@@ -144,7 +152,7 @@ impl Audio {
         let pass = |d: f32| vec![Echo::new(r, 11.3 + d), Echo::new(r, 3.7 + d)];
         Audio {
             rate: r, notes: Vec::with_capacity(96), combs: [make(0.0), make(1.9)], passes: [pass(0.0), pass(0.3)], song: 0, bar: 0, wait: 1.6, motif: Vec::new(), last: 4,
-            music: 0.7, sound: 0.8, air: Air::Meadow, near: [0.0; 3], clock: 0.0, bird: 2.5, beat: 0.0, crowd: false, hum: 0.0, word: 0.0, clap: 0.0, claps: [[0.0; 3]; 5], room: [0.0; 4], gain: 0.0, squish: 0.0, tick: false, voice: 0.6, low: [0.0; 8], rng: Rng::new(2024),
+            music: 0.7, sound: 0.8, air: Air::Meadow, near: [0.0; 3], clock: 0.0, bird: 2.5, beat: 0.0, crowd: false, hum: 0.0, word: 0.0, clap: 0.0, claps: [[0.0; 3]; 5], room: [0.0; 4], sky: [[0.0, 0.0, 1.0]; 2], rain: [0.0; 3], drop: 0.0, gain: 0.0, squish: 0.0, tick: false, voice: 0.6, low: [0.0; 8], rng: Rng::new(2024),
         }
     }
 
@@ -204,6 +212,11 @@ impl Audio {
             Cue::Win => self.tune(Mallet, &[(0.0, 60.0), (0.0, 67.0), (0.12, 72.0), (0.24, 76.0), (0.36, 79.0), (0.55, 84.0)], 1.6, 0.24),
             Cue::Paper => { for t in [0.0, 0.05, 0.11] { let f = self.rng.range(2400.0, 4200.0); self.play(Noise, t, (f, f * 0.6), 0.01, 0.07, 0.16) } }
             Cue::Crowd(on) => { self.crowd = on; if on { self.word = 0.2; } else { self.clap = self.clap.min(0.4); } }
+            Cue::Crack => for (t, f, v) in [(0.0, 3400.0, 0.9), (0.035, 2300.0, 0.7), (0.09, 4100.0, 0.5), (0.16, 2900.0, 0.35)] {
+                self.play(Noise, t, (f * r, f * 0.4), 0.0006, 0.035, v);
+                self.play(Sine, t, (f * 0.42, f * 0.36), 0.0006, 0.05, v * 0.22);
+            },
+            Cue::Weather(a, b, c) => self.sky[1] = [a, b, c],
             Cue::Step(v) => { self.play(Sine, 0.0, (120.0 * r, 62.0), 0.003, 0.07, 0.20 * v); self.play(Noise, 0.0, (620.0 * r, 260.0), 0.002, 0.045, 0.16 * v) }
             // Many say "ooh", each at their own height.
             Cue::Gasp => for _ in 0..7 {
@@ -309,9 +322,19 @@ impl Audio {
         self.bird -= dt;
         self.clock += dt;
         let indoors = matches!(self.air, Air::Workshop | Air::WorkshopNight);
+        // Single drops from the boughs, or on the window sill.
+        self.drop -= dt;
+        let rain = self.sky[0][0];
+        let dripping = rain > 0.15 && self.drop <= 0.0;
+        if dripping { self.drop = self.rng.range(0.03, 0.16) / rain; }
         let mut add = |f: (f32, f32), at: f32, attack: f32, len: f32, vol: f32, pan: f32, wave: Wave| if self.notes.len() < 70 {
             self.notes.push(Note { wave, f0: f.0, f1: f.1, at: -at, attack, len, vol, pan, phase: 0.0, low: 0.0, band: 0.0, music: false });
         };
+        if dripping {
+            let f = self.rng.range(700.0, 2100.0) * if indoors { 0.7 } else { 1.0 };
+            let (vol, pan) = (self.rng.range(0.004, 0.022) * rain.sqrt(), self.rng.range(-0.95, 0.95));
+            add((f, f * 1.5), 0.0, 0.002, 0.035, vol, pan, Wave::Sine);
+        }
         if indoors && self.clock >= 1.0 {
             self.tick = !self.tick;
             let f = if self.tick { 1.0 } else { 0.8 };
@@ -323,6 +346,8 @@ impl Audio {
         let r = &mut self.rng;
         let (pan, far) = (r.range(-0.95, 0.95), r.range(0.35, 1.0) * if indoors { 0.35 } else { 1.0 });
         self.bird = r.range(1.6, 7.0);
+        // In the rain they keep quiet, in the cold only few are left.
+        if r.chance((rain * 1.6).max(self.sky[0][1] * 0.8).min(1.0)) { return }
         if matches!(self.air, Air::MeadowNight | Air::WorkshopNight) {
             // An owl, seldom.
             self.bird = r.range(14.0, 34.0);
@@ -354,6 +379,13 @@ impl Audio {
             self.chatter(len);
             self.clap = (self.clap - len).max(0.0);
             let goal = match self.air { Air::Meadow => [1.0, 1.0, 0.0], Air::MeadowNight => [0.55, 0.9, 1.0], Air::Workshop => [0.22, 0.0, 0.0], Air::WorkshopNight => [0.16, 0.0, 0.22], Air::Hall => [0.0; 3] };
+            let k = (len * 0.5).min(1.0);
+            for i in 0..3 { self.sky[0][i] += (self.sky[1][i] - self.sky[0][i]) * k; }
+            let [rain, cold, warm] = self.sky[0];
+            // Ice lies on the water, and crickets need a warm night.
+            let goal = [goal[0], goal[1] * (1.0 - 0.8 * cold), goal[2] * warm * (1.0 - rain).max(0.0)];
+            let wet = rain * match self.air { Air::Hall => 0.0, Air::Workshop | Air::WorkshopNight => 0.45, _ => 1.0 };
+            let dull = if matches!(self.air, Air::Workshop | Air::WorkshopNight) { 0.10 } else { 0.34 };
             for (n, g) in self.near.iter_mut().zip(goal) { *n += (g - *n) * (len * 1.2).min(1.0); }
             self.beat = (self.beat + len) % 7200.0;
             let t = self.beat;
@@ -365,7 +397,7 @@ impl Audio {
             self.notes.retain(|n| n.at < n.len * 1.02 + 0.02);
             for f in block.chunks_exact_mut(2) {
                 self.gain += (self.music - self.gain) * dt * 3.0;
-                let (mut l, mut r, mut wet) = (0.0f32, 0.0f32, 0.0f32);
+                let (mut l, mut r, mut wetness) = (0.0f32, 0.0f32, 0.0f32);
                 for n in &mut self.notes {
                     n.at += dt;
                     if n.at < 0.0 { continue }
@@ -407,7 +439,7 @@ impl Audio {
                     } * up * n.vol * if n.music { self.gain } else { self.sound };
                     l += v * (1.0 - n.pan * 0.7);
                     r += v * (1.0 + n.pan * 0.7);
-                    wet += v * if n.music { if matches!(n.wave, Wave::Bass) { 0.05 } else { 0.55 } } else { 0.22 };
+                    wetness += v * if n.music { if matches!(n.wave, Wave::Bass) { 0.05 } else { 0.55 } } else { 0.22 };
                 }
                 let x = self.rng.unit() * 2.0 - 1.0;
                 if self.near[0] > 0.002 {
@@ -419,6 +451,16 @@ impl Audio {
                     let w = (self.low[3] * 0.10 + self.low[4] * 0.05) * wave * wave * self.near[1] * self.sound;
                     l += v * 1.1 + w * 0.7;
                     r += v * 0.8 + w * 1.2;
+                }
+                if wet > 0.002 {
+                    // Many drops together are a soft hiss without its deep part, left and right each for itself.
+                    let y = self.rng.unit() * 2.0 - 1.0;
+                    self.rain[0] += (x - self.rain[0]) * dull;
+                    self.rain[1] += (y - self.rain[1]) * dull;
+                    self.rain[2] += ((x + y) * 0.5 - self.rain[2]) * 0.03;
+                    let k = 0.034 * wet * self.sound * (0.85 + 0.25 * gust);
+                    l += (self.rain[0] - self.rain[2]) * k;
+                    r += (self.rain[1] - self.rain[2]) * k;
                 }
                 if self.near[2] > 0.002 {
                     self.low[6] = (self.low[6] + 4180.0 * dt).fract();
@@ -434,7 +476,7 @@ impl Audio {
                     let v = (self.room[0] - self.room[1]) * 0.030 * self.hum * self.sound * (0.8 + 0.2 * gust);
                     l += v;
                     r += v * 0.9;
-                    wet += v * 0.5;
+                    wetness += v * 0.5;
                 }
                 if self.clap > 0.0 || self.claps.iter().any(|c| c[0] > 0.001) {
                     // Hands of many: each hit is a short breath of noise at its own height.
@@ -452,12 +494,12 @@ impl Audio {
                         let pan = k as f32 / 2.0 - 1.0;
                         l += v * (1.0 - 0.6 * pan);
                         r += v * (1.0 + 0.6 * pan);
-                        wet += v * 0.35;
+                        wetness += v * 0.35;
                     }
                 }
                 let mut side = [0.0; 2];
                 for c in 0..2 {
-                    let mut w = self.combs[c].iter_mut().map(|e| e.comb(wet)).sum::<f32>() * 0.25;
+                    let mut w = self.combs[c].iter_mut().map(|e| e.comb(wetness)).sum::<f32>() * 0.25;
                     for e in &mut self.passes[c] { w = e.pass(w); }
                     side[c] = w;
                 }
@@ -490,6 +532,23 @@ mod tests {
         assert!((4_000..32_000).contains(&loud), "{loud}");
         let mean = out.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / out.len() as f64;
         assert!(mean.sqrt() > 400.0, "{}", mean.sqrt());
+    }
+
+    #[test]
+    fn rain_is_heard_and_ends() {
+        let mut a = Audio::new(32_000);
+        a.set(0.0, 1.0, Air::MeadowNight);
+        let mut level = |c: Cue| {
+            a.cue(c);
+            let mut out = vec![0i16; 32_000 * 2 * 8];
+            a.fill(&mut out);
+            let end = &out[32_000 * 2 * 5..];
+            assert!(end.iter().all(|v| v.unsigned_abs() < 16_000));
+            (end.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / end.len() as f64).sqrt()
+        };
+        let (dry, wet, after) = (level(Cue::Weather(0.0, 0.0, 0.0)), level(Cue::Weather(1.0, 0.0, 0.0)), level(Cue::Weather(0.0, 0.0, 0.0)));
+        println!("dry {dry:.0} rain {wet:.0} after {after:.0}");
+        assert!(wet > dry * 1.6 && after < wet * 0.7, "{dry} {wet} {after}");
     }
 
     /// The public is heard, but softer than the music; applause is louder than the talk, and all ends with the auction.

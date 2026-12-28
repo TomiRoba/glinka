@@ -4,11 +4,13 @@
 use crate::audio::{Air, Cue};
 use crate::draw::*;
 use crate::icons::Icon;
+use crate::kiln;
 use crate::lang::{Lang, LANGS};
 use crate::order::{self, price, Auction, Order, Score, Stage, MAX_ORDERS, PAUSE, PEOPLE};
 use crate::crowd::{self, Crowd};
 use crate::life::Life;
-use crate::paint::{Carve, Hue, Layer, PATTERNS, PIGMENTS, RELIEFS};
+use crate::nature::{self, Weather};
+use crate::paint::{self, Carve, Hue, Layer, PATTERNS, PIGMENTS, RELIEFS};
 use crate::rng::Rng;
 use crate::room::{self, Place};
 use crate::save::{Save, Work};
@@ -28,7 +30,7 @@ pub const TELEGRAM: &str = "https://t.me/TomiRoba";
 pub enum Screen { Intro, Story(u8), Home, Orders, Work, Auction, Result }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Sheet { None, Settings, Languages, Shop, Leave, Wish }
+pub enum Sheet { None, Settings, Languages, Shop, Leave, Wish, Daily, Shelf }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Update { None, Checking, Latest, Loading(f32), Ready, Failed }
@@ -39,7 +41,8 @@ enum Tool { Wheel, Hand, Smooth, Form, Carve, Parts, Color, Pattern, Tattoo, Bru
 const SHAPING: [(Tool, Icon, &str); 6] = [(Tool::Wheel, Icon::Wheel, "wheel"), (Tool::Hand, Icon::Hand, "hand"), (Tool::Smooth, Icon::Smooth, "smooth"), (Tool::Form, Icon::Forms, "form"), (Tool::Carve, Icon::Carve, "carve"), (Tool::Parts, Icon::Jug, "parts")];
 const PAINTING: [(Tool, Icon, &str); 5] = [(Tool::Color, Icon::Drop, "color"), (Tool::Pattern, Icon::Pattern, "pattern"), (Tool::Tattoo, Icon::Tattoo, "tattoo"), (Tool::Brush, Icon::Brush, "brush"), (Tool::Finish, Icon::Sparkle, "finish")];
 /// Shelves of the shop.
-const SHELVES: [(Icon, &str); 6] = [(Icon::Drop, "color"), (Icon::Pattern, "pattern"), (Icon::Tattoo, "tattoo"), (Icon::Sparkle, "finish"), (Icon::Carve, "carve"), (Icon::Jug, "parts")];
+const SHELVES: [(Icon, &str); 7] = [(Icon::Drop, "color"), (Icon::Pattern, "pattern"), (Icon::Tattoo, "tattoo"), (Icon::Sparkle, "finish"), (Icon::Carve, "carve"), (Icon::Jug, "parts"), (Icon::Clay, "clay")];
+const CLAY: [&str; paint::CLAYS] = ["clay0", "clay1", "clay2", "clay3"];
 const FINISH: [&str; 7] = ["matte", "satin", "gloss", "crackle", "speckle", "pearl", "metal"];
 const PART: [&str; 4] = ["handles", "relief", "foot", "rim"];
 
@@ -51,6 +54,8 @@ const LESSONS: [&str; 10] = ["l_wheel", "l_wish", "l_form", "l_kiln", "l_color",
 enum Flip { Theme, Place, Walk }
 
 struct Gfx { gl: Gl, scene: Scene, life: Life, crowd: Crowd, main: Model, wish: Model, card: Option<Target>, thumbs: Option<Target>, snap: Option<Target>,
+    /// Pictures of the kept vases, and the vases on them.
+    shelf: Option<(Target, [Option<Vase>; 6])>,
     /// The next guests are dressed beside the game.
     cast: Option<std::thread::JoinHandle<crate::guests::Cast>> }
 
@@ -92,7 +97,27 @@ pub struct App {
     layer_of_color: usize,
     /// The layer or relief which is being changed.
     band: Option<usize>,
-    ready_forms: bool,
+    /// Ready forms, sizes or clays.
+    form_tab: usize,
+    /// Seconds since 1970, and the vase of this day.
+    now: f64,
+    daily: Order,
+    /// Its picture is on the card now.
+    peek: bool,
+    weather: Weather,
+    /// Chosen for a picture.
+    forced: Option<Weather>,
+    told: ([f32; 3], f32),
+    /// When the cat comes to the wheel, how long it has been there, and whether its print waits for an answer.
+    cat_due: Option<f32>,
+    visit: Option<f32>,
+    asking: bool,
+    /// The kiln will break this one.
+    burst: bool,
+    /// The place on the shelf which was tapped.
+    chosen: Option<usize>,
+    /// What is begun when the vase in work is given up for it.
+    leaving: Option<Order>,
     hue: Hue,
     brush: f32,
     /// How many times a line is drawn around the vase.
@@ -142,7 +167,7 @@ pub struct App {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Hold { None, Turn, Pull(f32), Lift, Dent, Soothe, Band(usize, f32), Cut(usize, f32), Ink(usize, f32, f32), Zone(usize, u8, f32), Stroke }
+enum Hold { None, Turn, Pull(f32), Lift, Dent, Soothe, Band(usize, f32), Cut(usize, f32), Ink(usize, f32, f32), Zone(usize, u8, f32), Stroke, Gold }
 
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -169,6 +194,10 @@ fn wearing(own: Option<Vase>, kind: usize, i: u8) -> Vase {
         1 => v.coat.layers.push(Layer::Band { pattern: i, hue, at: 0.55, width: if i < 2 { 0.10 } else { 0.18 }, count: 12 }),
         2 => v.coat.finish = i,
         7 => v.coat.layers.push(Layer::Tattoo { kind: i, hue, at: [0.0, 0.52], size: 0.40, turn: 0.0, times: 1 }),
+        9 => {
+            (v.clay, v.coat.base, v.coat.fade) = (i, None, None);
+            v.coat.layers.retain(|l| !l.zone());
+        }
         8 => v.carve.push(Carve { kind: i, at: 0.55, width: 0.34, count: 14, depth: 1.0 }),
         k => {
             v.parts[k - 3] = i;
@@ -186,6 +215,9 @@ impl App {
         ui.language(lang.code());
         ui.theme = if save.dark { DARK } else { LIGHT };
         let mut rng = Rng::new(seed);
+        let now = clock();
+        let day = (now / 86_400.0) as u32;
+        save.today = App::season(&save, now);
         if save.orders.is_empty() && save.wait <= 0.0 {
             let o = Order::random(&mut rng, &save);
             save.orders.push(o);
@@ -198,9 +230,10 @@ impl App {
             stored: save.text(), save, ui, lang, gfx: None, size: (1, 1), rng, screen: Screen::Intro, sheet: Sheet::None, last_sheet: Sheet::None, since: 0.0,
             shown: Vase::lump(), look: Look::DONE, remesh: true, repaint: true, recut: true, cut_wait: 0.0, rewish: true, trying: None, tried: None, angle: 0.4, spin: 0.35,
             lift: Spring { x: 0.0, v: 0.0 }, squash: Spring { x: 0.0, v: 0.0 }, camera: [Spring { x: 0.0, v: 0.0 }; 7], tool: Tool::Wheel, hold: Hold::None, undo: Vec::new(),
-            size_of: 0.4, pull_out: true, part: 0, layer_of_color: 0, band: None, ready_forms: true, hue: Hue::new(2), brush: 0.3, repeat: 1, soft: 1.0, kiln: 0.0, turns: 0.1, hurry: 1.0, cat: None, guests: [0; PEOPLE], gone: false, last: Vec::new(), draw_lots: seed ^ 0x6E57, order_at: 0, auction: None, score: None, sold: None, shop: 0,
+            size_of: 0.4, pull_out: true, part: 0, layer_of_color: 0, band: None, form_tab: 0, now, daily: Order::daily(day), peek: false, weather: Weather::default(), forced: None, told: ([-1.0; 3], 0.0), cat_due: None, visit: None, asking: false, burst: false, chosen: None, leaving: None, hue: Hue::new(2), brush: 0.3, repeat: 1, soft: 1.0, kiln: 0.0, turns: 0.1, hurry: 1.0, cat: None, guests: [0; PEOPLE], gone: false, last: Vec::new(), draw_lots: seed ^ 0x6E57, order_at: 0, auction: None, score: None, sold: None, shop: 0,
             coins, reveal: None, flip: None, open: None, check: None, update: Update::None, store: 0.0, window: 0.0, longest: 0.0, warm: false, frames: 0, drawn: 0, scale: 1.0, paused: false, lesson_time: 0.0, full: false, cheered: false, bubble: None, worked: 0.0,
         };
+        a.weather = nature::weather(a.save.today, now as u64);
         a.show_home();
         let c = a.goal();
         for (s, v) in a.camera.iter_mut().zip(c) { s.x = v; }
@@ -209,13 +242,38 @@ impl App {
         a
     }
 
+    /// By the calendar, unless the player likes another one better.
+    fn season(save: &Save, now: f64) -> u8 {
+        if save.season > 0 { (save.season - 1) % 4 } else { nature::season(now as u64) }
+    }
+    fn today(&self) -> u32 {
+        (self.now / 86_400.0) as u32
+    }
+
+    /// The weather goes on, and at midnight there is a new vase of the day.
+    fn pass(&mut self, dt: f32, g: &mut Gfx) {
+        self.now += f64::from(dt);
+        // After a long sleep the clock of the device knows better.
+        if self.frames % 240 == 0 { let c = clock(); if (c - self.now).abs() > 3.0 { self.now = c; } }
+        if self.daily.day != self.today() { self.daily = Order::daily(self.today()); if self.peek { self.rewish = true; } }
+        self.save.today = App::season(&self.save, self.now);
+        let to = self.forced.unwrap_or_else(|| nature::weather(self.save.today, self.now as u64));
+        self.weather.follow(to, 1.0 - (-dt * if self.forced.is_some() { 60.0 } else { 0.35 }).exp());
+        (g.scene.weather, g.life.weather) = (self.weather, self.weather);
+        let w = self.weather;
+        let sky = [w.rain, w.cover, w.warm];
+        self.told.1 -= dt;
+        if self.told.1 <= 0.0 { self.told = (sky, 2.0); self.ui.cue(Cue::Weather(sky[0], sky[1], sky[2])); }
+        g.scene.keep(&g.gl, &self.save.shelf);
+    }
+
     pub fn attach(&mut self, gl: Gl) -> Result<(), String> {
         self.ui.attach(&gl)?;
         let mut scene = Scene::new(&gl)?;
         scene.place = self.place();
         scene.prepare(&gl, self.save.dark);
         let (main, wish) = (Model::new(&gl), Model::new(&gl));
-        self.gfx = Some(Gfx { scene, life: Life::new(u64::from(self.rng.roll())), crowd: Crowd::new(u64::from(self.rng.roll())), main, wish, card: None, thumbs: None, snap: None, cast: None, gl });
+        self.gfx = Some(Gfx { scene, life: Life::new(u64::from(self.rng.roll())), crowd: Crowd::new(u64::from(self.rng.roll())), main, wish, card: None, thumbs: None, snap: None, shelf: None, cast: None, gl });
         (self.remesh, self.repaint, self.recut, self.rewish) = (true, true, true, true);
         Ok(())
     }
@@ -304,6 +362,7 @@ impl App {
         if s != Sheet::None { self.last_sheet = s; }
         self.ui.cue(if s == Sheet::None { Cue::Close } else { Cue::Open });
         self.sheet = s;
+        if s != Sheet::Leave { self.leaving = None; }
         self.trying = None;
         self.lesson_time = 0.0;
     }
@@ -319,7 +378,7 @@ impl App {
 
     fn show_home(&mut self) {
         if let Some(w) = &self.save.work {
-            let look = if w.stage == Stage::Paint { Look::DONE } else { Look::RAW };
+            let look = if matches!(w.stage, Stage::Paint | Stage::Mend) { Look::DONE } else { Look::RAW };
             self.show(w.vase.clone(), look);
         } else {
             // Something pretty made from what is owned.
@@ -344,11 +403,14 @@ impl App {
     }
 
     fn begin(&mut self, o: Option<Order>) {
+        // Not while somebody still learns, and not every time.
+        self.cat_due = (self.save.done + self.save.sold >= 2 && self.rng.chance(0.22)).then(|| self.rng.range(12.0, 30.0));
+        (self.visit, self.asking) = (None, false);
         self.save.work = Some(Work { vase: Vase::lump(), stage: Stage::Shape, order: o });
         self.tool = Tool::Wheel;
         self.undo.clear();
         self.band = None;
-        self.ready_forms = true;
+        self.form_tab = 0;
         self.go(Screen::Work);
         // The lump falls on the wheel, which stands still at first.
         self.lift = Spring { x: 0.75, v: 0.0 };
@@ -357,7 +419,7 @@ impl App {
 
     fn show_work(&mut self) {
         let Some(w) = &self.save.work else { return self.go(Screen::Home) };
-        let paint = w.stage == Stage::Paint;
+        let paint = matches!(w.stage, Stage::Paint | Stage::Mend);
         let look = if paint { Look::DONE } else { Look::RAW };
         self.show(w.vase.clone(), look);
         if paint && !PAINTING.iter().any(|t| t.0 == self.tool) { self.tool = Tool::Color; }
@@ -383,7 +445,7 @@ impl App {
         if let Some(w) = &mut self.save.work {
             f(&mut w.vase);
             self.shown = w.vase.clone();
-            if shape { self.remesh = true; self.recut |= !self.shown.carve.is_empty(); } else { self.repaint = true }
+            if shape { self.remesh = true; self.recut |= !self.shown.carve.is_empty() || self.shown.paw.is_some() || !self.shown.cracks.is_empty(); } else { self.repaint = true }
         }
     }
 
@@ -499,12 +561,13 @@ impl App {
     fn covered(&self) -> f32 {
         match (self.screen, self.stage()) {
             (Screen::Work, Some(Stage::Bake)) => 60.0,
+            (Screen::Work, Some(Stage::Mend)) => 222.0,
             (Screen::Work, _) => 262.0,
             (Screen::Orders, _) => 292.0,
             (Screen::Auction, _) => 300.0,
             (Screen::Result, _) => 372.0,
             (Screen::Story(_), _) => 250.0,
-            _ => 210.0,
+            _ => 262.0,
         }
     }
 
@@ -528,6 +591,8 @@ impl App {
                 if self.screen == Screen::Orders && self.save.orders.len() == 1 { self.show_order(); }
             }
         }
+        self.pass(dt, g);
+        self.cat_comes(dt, g);
         let goal = self.goal();
         for (s, v) in self.camera.iter_mut().zip(goal) { s.step(v, 22.0, 9.4, dt); }
         let baking = self.stage() == Some(Stage::Bake) && self.screen == Screen::Work;
@@ -661,14 +726,20 @@ impl App {
             self.ui.cue(Cue::Bell);
             self.ui.cue(Cue::Out);
             self.look = Look { heat: 0.62, ..Look::DONE };
-            if let Some(w) = &mut self.save.work { (w.vase.coat.base, w.vase.coat.accent) = (None, None); }
+            let front = -self.angle / TAU;
+            if let Some(w) = &mut self.save.work {
+                (w.vase.coat.base, w.vase.coat.accent) = (None, None);
+                if self.burst { w.vase.cracks = kiln::split(&w.vase, front, &mut self.rng); }
+                self.shown = w.vase.clone();
+            }
+            if self.burst { (self.spin, self.recut) = (0.0, true); self.ui.cue(Cue::Crack); }
             self.store = 9.0;
         }
         let k = ((t - ring) / (back - ring)).min(1.0);
         self.lift.x = 1.7 * (1.0 - k * k * (3.0 - 2.0 * k)).powi(2);
         self.look.heat = 0.62 - 0.30 * k;
         if k >= 1.0 {
-            if let Some(w) = &mut self.save.work { w.stage = Stage::Paint; }
+            if let Some(w) = &mut self.save.work { w.stage = if kiln::mended(&w.vase.cracks) < 1.0 { Stage::Mend } else { Stage::Paint }; }
             self.undo.clear();
             self.tool = Tool::Color;
             self.layer_of_color = 0;
@@ -681,6 +752,9 @@ impl App {
     }
 
     fn start_baking(&mut self) {
+        // Now and then one bursts, but none of the first, and never the one which all make alike.
+        self.burst = self.save.done + self.save.sold >= 2 && self.rng.chance(0.2) && self.save.work.as_ref().is_some_and(|w| w.order.as_ref().is_none_or(|o| o.day == 0));
+        (self.cat_due, self.visit, self.asking) = (None, None, false);
         if let Some(w) = &mut self.save.work { w.stage = Stage::Bake; }
         (self.kiln, self.hurry, self.since, self.lesson_time) = (0.0, 1.0, 0.0, 0.0);
         self.learn("l_kiln");
@@ -696,7 +770,19 @@ impl App {
         match w.order {
             Some(o) => {
                 let s = order::judge(&w.vase, &o.vase);
-                let pay = (o.pay as f32 * (0.35 + 0.85 * s.total)) as u32;
+                let mut pay = (o.pay as f32 * (0.35 + 0.85 * s.total)) as u32;
+                pay += gifts(&w.vase, &o).iter().map(|g| (pay as f32 * g.1) as u32).sum::<u32>();
+                if o.day > 0 {
+                    let [last, best, row] = self.save.daily;
+                    let much = (s.total * 100.0).round() as u32;
+                    if last == o.day {
+                        // Once more for the honour.
+                        pay /= 5;
+                        self.save.daily[1] = best.max(much);
+                    } else {
+                        self.save.daily = [o.day, much, if last + 1 == o.day { row + 1 } else { 1 }];
+                    }
+                }
                 self.save.coins += pay;
                 self.save.done += 1;
                 self.save.stars += s.stars();
@@ -706,16 +792,91 @@ impl App {
                 self.ui.cue(Cue::Win);
             }
             None => {
-                self.auction = Some(Auction::new(&w.vase, &mut self.rng));
-                (self.sold, self.cheered) = (None, false);
-                self.screen = Screen::Auction;
-                self.ui.cue(Cue::Open);
+                return self.to_hall(w.vase);
             }
         }
         self.since = 0.0;
         self.spin = 0.5;
         self.squash.v = 5.0;
         self.store = 9.0;
+    }
+
+    /// Takes a vase to the auction.
+    fn to_hall(&mut self, v: Vase) {
+        self.auction = Some(Auction::new(&v, &mut self.rng));
+        (self.sold, self.cheered) = (None, false);
+        self.show(v, Look::DONE);
+        self.screen = Screen::Auction;
+        self.ui.cue(Cue::Open);
+        (self.since, self.spin, self.squash.v) = (0.0, 0.5, 5.0);
+        self.store = 9.0;
+    }
+
+    /// Puts the vase in work on a free place around the wheel.
+    fn keep(&mut self) {
+        let Some(free) = self.save.shelf.iter().position(Option::is_none) else {
+            self.chosen = None;
+            self.ui.cue(Cue::Refuse);
+            return self.sheet(Sheet::Shelf);
+        };
+        let Some(w) = self.save.work.take() else { return };
+        self.save.shelf[free] = Some(w.vase);
+        self.undo.clear();
+        self.store = 9.0;
+        self.go(Screen::Home);
+        self.ui.cue(Cue::Stamp);
+        self.ui.cue(Cue::Win);
+    }
+
+    /// The cat is curious about what turns there, and touches it.
+    fn cat_comes(&mut self, dt: f32, g: &mut Gfx) {
+        const TOUCH: f32 = 0.85;
+        g.life.reach = None;
+        if self.screen != Screen::Work || self.stage() != Some(Stage::Shape) { (self.visit, self.asking) = (None, false); return }
+        if let Some(t) = &mut self.cat_due {
+            if self.sheet == Sheet::None && self.lift.x <= 0.0 && self.shown.paw.is_none() { *t -= dt; }
+            if *t < 0.0 && self.hold == Hold::None { self.cat_due = None; self.visit = Some(0.0); self.ui.cue(Cue::Meow); }
+        }
+        let Some(t) = self.visit else { return };
+        let now = t + dt;
+        // Right in front of its paw, in the middle of the wall.
+        let (a, v) = (0.75f32, self.shown.paw.map_or_else(|| kiln::room(&self.shown), |p| p[1]));
+        if t < TOUCH && now >= TOUCH {
+            let u = ((a - self.angle) / TAU).rem_euclid(1.0);
+            self.remember();
+            self.alter(true, |w| w.paw = Some([u, v]));
+            self.cut_wait = 0.0;
+            self.squash.v -= 3.0;
+            self.ui.cue(Cue::Squish(1.0));
+            self.ui.cue(Cue::Pop);
+        }
+        // It turns to the player while the paw goes back.
+        if now > TOUCH + 0.25 && now < TOUCH + 1.05 { self.angle -= dt * 0.72; }
+        let k = if now < TOUCH { now / TOUCH } else { 1.0 - (now - TOUCH - 0.18) / 0.8 };
+        let r = self.shown.radius_at(v, a - self.angle);
+        let y = room::TABLE + self.shown.foot() + v * self.shown.height;
+        g.life.reach = Some((vec3(a.sin() * r, y, a.cos() * r), k.clamp(0.0, 1.0)));
+        self.visit = Some(now);
+        if now > TOUCH + 1.05 { self.visit = None; self.asking = true; self.since = self.since.max(1.0); self.ui.set(id("paws"), 0.0); }
+    }
+
+    /// What is lent for the vase of the day comes after what one owns.
+    fn have(&self, kind: usize) -> Vec<u8> {
+        let mut l = match kind { 0 => &self.save.pigments, 1 => &self.save.patterns, 2 => &self.save.finishes, 7 => &self.save.tattoos, 8 => &self.save.carves, 9 => &self.save.clays, k => &self.save.parts[k - 3] }.clone();
+        if let Some(o) = self.save.work.as_ref().and_then(|w| w.order.as_ref()).filter(|o| o.day > 0) {
+            let (v, c) = (&o.vase, &o.vase.coat);
+            let more: Vec<u8> = match kind {
+                0 => [c.base, c.fade, c.accent].into_iter().flatten().chain(c.layers.iter().map(Layer::hue)).map(|h| h.id).collect(),
+                1 => c.layers.iter().filter_map(|l| if let Layer::Band { pattern, .. } = l { Some(*pattern) } else { None }).collect(),
+                2 => vec![c.finish],
+                7 => c.layers.iter().filter_map(|l| if let Layer::Tattoo { kind, .. } = l { Some(*kind) } else { None }).collect(),
+                8 => v.carve.iter().map(|c| c.kind).collect(),
+                9 => vec![v.clay],
+                k => vec![v.parts[k - 3]],
+            };
+            for i in more { if !l.contains(&i) { l.push(i); } }
+        }
+        l
     }
 
     fn sell(&mut self) {
@@ -783,7 +944,11 @@ impl App {
         let old = flat(&self.ui, [p.at[0] - p.delta[0], p.at[1] - p.delta[1]]);
         let v = (now.y - at.y - self.shown.foot()) / self.shown.height;
         let shaping = self.stage() == Some(Stage::Shape);
-        if p.pressed {
+        if p.pressed && self.stage() == Some(Stage::Mend) {
+            // Near a crack the finger pours, elsewhere it turns the vase.
+            let mut near = self.shown.clone();
+            self.hold = if hit.is_some_and(|(v, a)| kiln::pour(&mut near, [a / TAU, v], 0.070) > 0) { Hold::Gold } else { Hold::Turn };
+        } else if p.pressed {
             self.hold = match self.tool {
                 Tool::Wheel | Tool::Smooth if shaping && (-0.12..1.2).contains(&v) => {
                     self.remember();
@@ -893,6 +1058,12 @@ impl App {
                     }
                 });
             }
+            Hold::Gold if p.down => if let Some((v, a)) = hit {
+                let mut n = 0;
+                self.alter(true, |w| n = kiln::pour(w, [a / TAU, v], 0.034));
+                self.remesh = false;
+                if n > 0 { self.ui.cue(Cue::Notch(kiln::mended(&self.shown.cracks))); self.lesson_time = 0.0; }
+            },
             Hold::Stroke if moved > 0.0 => if let Some((v, a)) = hit {
                 let mut u = a / TAU;
                 let mut last = None;
@@ -1074,6 +1245,30 @@ impl App {
         let label = self.lang.t(if busy { "resume" } else { "play" });
         let kw = (cw - 40.0).min(330.0);
         if self.ui.button(&g.gl, id("play"), rect((w - kw) * 0.5, low - 158.0, kw, 66.0), Some(Icon::Play), label, t.main, t.on_main) { self.go(if busy { Screen::Work } else { Screen::Orders }); }
+        // What is new today, and what was kept.
+        let half = (cw.min(460.0) - 10.0) * 0.5;
+        for i in 0..2 {
+            let r = rect(w * 0.5 - half - 5.0 + (half + 10.0) * i as f32, low - 214.0, half, 46.0);
+            let (p, click) = self.ui.press(id("today") ^ (i as u64) << 8, r);
+            let q = r.scale(1.0 - 0.05 * p);
+            self.ui.shadow(q, 16.0, 14.0, 0.28);
+            self.ui.slab(q, 16.0, t.panel);
+            let m = q.mid()[1];
+            self.ui.icon([Icon::Day, Icon::Heart][i], [q.x + 25.0, m], 28.0, [t.gold, t.main][i]);
+            let done = self.save.daily[0] == self.today();
+            let end = if i == 0 { if done { format!("{}%", self.save.daily[1]) } else { String::new() } } else { self.save.shelf.iter().flatten().count().to_string() };
+            let ew = if end.is_empty() { 0.0 } else { self.ui.width(&end, 14.0, Face::Head) + 8.0 };
+            self.ui.label(&g.gl, self.lang.t(["daily", "shelf"][i]), q.x + 45.0, m, 14.0, q.w - 57.0 - ew, Face::Head, Align::Left, t.ink);
+            if !end.is_empty() { self.ui.text(&g.gl, &end, q.x + q.w - 13.0, m, 14.0, Face::Head, Align::Right, if i == 0 { t.accent } else { t.soft }); }
+            if i == 0 && !done {
+                let d = 11.0 + 1.5 * (self.ui.time * 3.0).sin();
+                self.ui.flat(rect(q.x + q.w - 9.0 - d * 0.5, q.y - d * 0.5 + 3.0, d, d), d * 0.5, t.main);
+            }
+            if click {
+                self.chosen = None;
+                if i == 0 { (self.peek, self.rewish) = (true, true); self.sheet(Sheet::Daily); } else { self.sheet(Sheet::Shelf); }
+            }
+        }
         // Three more below.
         let gap = 10.0;
         let bw = (cw - 2.0 * gap) / 3.0;
@@ -1242,6 +1437,7 @@ impl App {
         let (safe, h) = (self.ui.safe, self.ui.h);
         let y = safe[1] + 12.0;
         if stage == Stage::Bake { return self.clock(g) }
+        if stage == Stage::Mend { return self.mend(g) }
         if self.ui.key(id("back"), rect(x, y, 46.0, 46.0), Icon::Back, t.panel, t.ink) { return self.go(Screen::Home) }
         if self.ui.key(id("undo"), rect(x + w - 46.0, y, 46.0, 46.0), Icon::Undo, if self.undo.is_empty() { fade(t.panel, 0.6) } else { t.panel }, if self.undo.is_empty() { t.soft } else { t.ink }) { self.undo(); }
         let order = self.save.work.as_ref().and_then(|w| w.order.clone());
@@ -1269,7 +1465,12 @@ impl App {
         let (label, icon) = if stage == Stage::Shape { ("to_kiln", Icon::Flame) } else if order.is_some() { ("give", Icon::Gift) } else { ("to_auction", Icon::Gavel) };
         let bw = (self.ui.width(self.lang.t(label), 17.5, Face::Head) + 76.0).clamp(140.0, 230.0);
         let next = self.next_key(bw, py);
-        if self.ui.button(&g.gl, id("onward"), next, Some(icon), self.lang.t(label), t.main, t.on_main) {
+        if self.visit.is_some() || self.asking { self.paw_card(g, rect(x, py, w, ph)); }
+        else if stage == Stage::Paint && order.is_none() && self.ui.button(&g.gl, id("keep"), rect(x, next.y, (next.x - x - 10.0).min(170.0), next.h), Some(Icon::Heart), self.lang.t("keep"), t.panel, t.ink) {
+            (self.ui.alpha, self.ui.shift) = (1.0, [0.0; 2]);
+            return self.keep();
+        }
+        if self.visit.is_none() && !self.asking && self.ui.button(&g.gl, id("onward"), next, Some(icon), self.lang.t(label), t.main, t.on_main) {
             if stage == Stage::Shape { self.start_baking() } else { self.hand_over() }
             (self.ui.alpha, self.ui.shift) = (1.0, [0.0; 2]);
             return;
@@ -1307,16 +1508,100 @@ impl App {
         self.ui.grab(id("panel"), r);
         // On the wheel it turns by itself, otherwise it slows down.
         let wheel = match self.tool { Tool::Wheel | Tool::Smooth => 5.2, Tool::Form => 1.4, Tool::Carve | Tool::Parts => 0.7, _ => 0.0 };
-        self.work_touch_with(g);
+        // While the cat is there, the wheel stands still.
+        let calm = self.visit.is_some() || self.asking;
+        let wheel = if calm { 0.0 } else { wheel };
+        if self.visit.is_none() { self.work_touch_with(g); } else { self.hold = Hold::None; }
         if self.hold != Hold::Turn {
             let to = if self.lift.x > 0.0 || matches!(self.hold, Hold::Cut(..)) { 0.0 } else { wheel };
             // It takes a moment to get going.
-            let quick = if to > self.spin { 1.1 } else if self.hold == Hold::None { 2.6 } else { 9.0 };
+            let quick = if self.visit.is_some() { 7.0 } else if to > self.spin { 1.1 } else if self.hold == Hold::None { 2.6 } else { 9.0 };
             self.spin += (to - self.spin) * (1.0 - (-self.ui.dt * quick).exp());
         }
         self.handles();
         if self.worked > 0.09 && self.teaching("l_wheel") { self.learn("l_wheel"); self.worked = 0.0; }
         if self.worked > 0.5 && self.teaching("l_pattern") { self.learn("l_pattern"); self.worked = 0.0; }
+    }
+
+    /// Whether the print of the cat may stay.
+    fn paw_card(&mut self, g: &mut Gfx, panel: Rect) {
+        if !self.asking { return }
+        let t = self.ui.theme;
+        let k = self.ui.spring(id("paws"), 1.0, SNAPPY);
+        let keep = (self.ui.alpha, self.ui.shift);
+        self.ui.alpha *= k.clamp(0.0, 1.0);
+        self.ui.shift[1] += 40.0 * (1.0 - k);
+        let r = rect(panel.x, panel.y - 130.0, panel.w, 120.0);
+        self.ui.shadow(r, 24.0, 20.0, 0.35);
+        self.ui.slab(r, 24.0, t.panel);
+        self.ui.icon(Icon::Paw, [r.x + 34.0, r.y + 34.0], 36.0, t.main);
+        self.ui.label(&g.gl, self.lang.t("paw"), r.x + 62.0, r.y + 24.0, 17.0, r.w - 78.0, Face::Head, Align::Left, t.ink);
+        self.ui.label(&g.gl, self.lang.t("paw_text"), r.x + 62.0, r.y + 46.0, 13.5, r.w - 78.0, Face::Text, Align::Left, t.soft);
+        let bw = (r.w - 34.0) * 0.5;
+        let off = self.ui.button(&g.gl, id("pawoff"), rect(r.x + 12.0, r.y + 64.0, bw, 46.0), Some(Icon::Smooth), self.lang.t("paw_off"), t.key, t.ink);
+        let on = self.ui.button(&g.gl, id("pawon"), rect(r.x + 22.0 + bw, r.y + 64.0, bw, 46.0), Some(Icon::Heart), self.lang.t("paw_keep"), t.main, t.on_main);
+        self.ui.grab(id("pawcard"), r);
+        (self.ui.alpha, self.ui.shift) = keep;
+        if off {
+            self.remember();
+            self.alter(true, |w| w.paw = None);
+            self.recut = true;
+            self.squash.v += 2.0;
+            self.ui.cue(Cue::Squish(0.6));
+        }
+        if on { self.ui.cue(Cue::Meow); }
+        if on || off { self.asking = false; self.store = 9.0; }
+    }
+
+    /// Gold for the cracks.
+    fn mend(&mut self, g: &mut Gfx) {
+        let t = self.ui.theme;
+        let (x, w) = self.column();
+        let e = ease(self.since / 0.5);
+        let h = 210.0;
+        if self.ui.key(id("back"), rect(x, self.ui.safe[1] + 12.0, 46.0, 46.0), Icon::Back, t.panel, t.ink) { return self.go(Screen::Home) }
+        let r = rect(x, self.ui.h - h - 12.0 - self.ui.safe[3], w, h);
+        self.ui.alpha = e;
+        self.ui.shift = [0.0, 80.0 * (1.0 - e)];
+        self.ui.shadow(r, 26.0, 24.0, 0.35);
+        self.ui.slab(r, 26.0, t.panel);
+        self.ui.icon(Icon::Sparkle, [r.x + 36.0, r.y + 34.0], 34.0, t.gold);
+        self.ui.label(&g.gl, self.lang.t("crack"), r.x + 62.0, r.y + 34.0, 19.0, w - 82.0, Face::Head, Align::Left, t.ink);
+        self.ui.paragraph(&g.gl, self.lang.t("crack_text"), rect(r.x + 20.0, r.y + 60.0, w - 40.0, 0.0), 14.0, Face::Text, Align::Left, t.soft);
+        let k = self.ui.spring(id("gold"), kiln::mended(&self.shown.cracks), SNAPPY).clamp(0.0, 1.0);
+        let bar = rect(r.x + 20.0, r.y + h - 46.0, w - 208.0, 12.0);
+        self.ui.flat(bar, 6.0, mix(t.key, t.ink, 0.10));
+        self.ui.flat(rect(bar.x, bar.y, (bar.w * k).max(12.0), 12.0), 6.0, t.gold);
+        let all = self.ui.button(&g.gl, id("goldall"), rect(r.x + w - 172.0, r.y + h - 64.0, 158.0, 48.0), None, self.lang.t("crack_rest"), t.key, t.ink);
+        (self.ui.alpha, self.ui.shift) = (1.0, [0.0; 2]);
+        self.ui.grab(id("panel"), r);
+        if all { self.alter(true, |w| for c in &mut w.cracks { c.gold = u32::MAX; }); self.remesh = false; }
+        self.work_touch_with(g);
+        if self.hold != Hold::Turn { self.spin *= 1.0 - (self.ui.dt * 4.0).min(1.0); }
+        if self.hold != Hold::Gold && kiln::mended(&self.shown.cracks) >= 1.0 && k > 0.985 {
+            if let Some(w) = &mut self.save.work { w.stage = Stage::Paint; }
+            self.undo.clear();
+            self.tool = Tool::Color;
+            (self.since, self.lesson_time) = (0.0, 0.0);
+            self.squash.v = 4.0;
+            self.store = 9.0;
+            self.ui.cue(Cue::Win);
+            return;
+        }
+        // Shows where to go on when nothing happens.
+        let Some((c, i)) = kiln::open(&self.shown.cracks).filter(|_| self.lesson_time > 1.6 && self.hold == Hold::None) else { return };
+        let crack = &self.shown.cracks[c];
+        let n = crack.pieces() - i;
+        let far = ((self.ui.time * 0.45).fract() * n.min(8) as f32) as usize;
+        let [u, v] = crack.points[i + far.min(n - 1)];
+        let a = u * TAU + self.angle;
+        let r = self.shown.radius_at(v, u * TAU);
+        let q = self.view().matrix().project_point3(self.table() + vec3(a.sin() * r, self.shown.foot() + v * self.shown.height, a.cos() * r));
+        let p = [(q.x * 0.5 + 0.5) * self.ui.w + 9.0, (0.5 - q.y * 0.5) * self.ui.h + 17.0];
+        let p = [self.ui.spring(id("goldx"), p[0], GENTLE), self.ui.spring(id("goldy"), p[1], GENTLE)];
+        self.ui.alpha = ease((self.lesson_time - 1.6) / 0.4);
+        self.ui.icon_turned(Icon::Finger, p, 46.0, -0.25, t.gold);
+        self.ui.alpha = 1.0;
     }
 
     /// Marks on the outline of the vase which show what can be dragged.
@@ -1406,7 +1691,7 @@ impl App {
             }
             if click {
                 // Leads to the tool which makes it.
-                let tool = match need { order::Need::Part(k, _) => { self.part = k; Tool::Parts } order::Need::Carve(_) => Tool::Carve, order::Need::Band(_) => Tool::Pattern, order::Need::Tattoo(_) => Tool::Tattoo };
+                let tool = match need { order::Need::Clay(_) => { self.form_tab = 2; Tool::Form } order::Need::Part(k, _) => { self.part = k; Tool::Parts } order::Need::Carve(_) => Tool::Carve, order::Need::Band(_) => Tool::Pattern, order::Need::Tattoo(_) => Tool::Tattoo };
                 if self.tool != tool { self.tool = tool; self.ui.set(id("options"), 0.0); self.band = self.last_of(); }
                 self.ui.cue(Cue::Toggle);
             }
@@ -1415,6 +1700,7 @@ impl App {
 
     fn need(&mut self, g: &mut Gfx, need: order::Need, r: Rect, ink: [f32; 4]) {
         match need {
+            order::Need::Clay(k) => self.ware(g, 9, k, r.scale(0.78)),
             order::Need::Part(k, p) => self.thumb(g, r.grow(r.w * 0.08), k, p),
             order::Need::Carve(k) => self.ui.relief(k, r, ink),
             order::Need::Band(k) => self.ui.pattern(k, r, ink),
@@ -1463,7 +1749,7 @@ impl App {
     /// Row of owned colours. Returns a new choice.
     fn swatches(&mut self, name: &'static str, r: Rect, at: Option<u8>, none: bool) -> Option<Option<u8>> {
         let t = self.ui.theme;
-        let list = self.save.pigments.clone();
+        let list = self.have(0);
         let d = r.h;
         let step = d + 6.0;
         let n = list.len() + 1 + usize::from(none);
@@ -1527,9 +1813,10 @@ impl App {
                 if let Some(v) = self.slide(g, "size", rect(r.x, r.y + 78.0, r.w, 40.0), "size", self.size_of, 0) { self.size_of = v; }
             }
             Tool::Form => {
-                let items = [(Some(Icon::Forms), self.lang.t("ready")), (Some(Icon::Sliders), self.lang.t("sizes"))];
-                if let Some(i) = self.ui.choice(&g.gl, id("forms"), rect(r.x, r.y, r.w, 38.0), &items, usize::from(!self.ready_forms)) { self.ready_forms = i == 0; }
-                if self.ready_forms {
+                let items = [(Some(Icon::Forms), self.lang.t("ready")), (Some(Icon::Sliders), self.lang.t("sizes")), (Some(Icon::Clay), self.lang.t("clay"))];
+                if let Some(i) = self.ui.choice(&g.gl, id("forms"), rect(r.x, r.y, r.w, 38.0), &items, self.form_tab) { self.form_tab = i; }
+                if self.form_tab == 2 { return self.clays(g, rect(r.x, r.y + 48.0, r.w, r.h - 48.0)) }
+                if self.form_tab == 0 {
                     if let Some(k) = self.forms(g, rect(r.x, r.y + 50.0, r.w, 96.0)) {
                         self.remember();
                         self.alter(true, |w| w.form(k));
@@ -1553,7 +1840,7 @@ impl App {
                 if used { self.ui.cue(Cue::Squish(0.3)); if self.teaching("l_form") { self.learn("l_form"); } }
             }
             Tool::Carve => {
-                let list = self.save.carves.clone();
+                let list = self.have(8);
                 let now = self.band.and_then(|i| self.shown.carve.get(i).copied().map(|c| (i, c)));
                 if let Some(k) = self.strip("carves", rect(r.x, r.y, r.w, 46.0), 2, &list, now.map(|c| c.1.kind)) {
                     self.remember();
@@ -1587,7 +1874,7 @@ impl App {
                 let items = PART.map(|p| (None, self.lang.t(p)));
                 if let Some(i) = self.ui.choice(&g.gl, id("parts"), rect(r.x, r.y, r.w, 34.0), &items, self.part) { self.part = i; }
                 let k = self.part;
-                let list = self.save.parts[k].clone();
+                let list = self.have(3 + k);
                 let strip = rect(r.x, r.y + 44.0, r.w, 56.0);
                 if let Some(i) = self.thumbs(g, "thumbs", strip, k, &list) {
                     self.remember();
@@ -1619,7 +1906,7 @@ impl App {
                 if let Some(h) = now { if let Some(v) = self.tone(g, "tone", rect(r.x, r.y + 104.0, r.w, 40.0), h) { set(self, Some(Hue { tint: v, ..h }), false); } }
             }
             Tool::Pattern => {
-                let list = self.save.patterns.clone();
+                let list = self.have(1);
                 let band = self.band.and_then(|i| match self.shown.coat.layers.get(i) { Some(Layer::Band { pattern, hue, width, count, .. }) => Some((i, *pattern, *hue, *width, *count)), _ => None });
                 let pick = self.strip("patterns", rect(r.x, r.y, r.w, 46.0), 0, &list, band.map(|b| b.1));
                 if let Some(p) = pick {
@@ -1648,7 +1935,7 @@ impl App {
                 }
             }
             Tool::Tattoo => {
-                let list = self.save.tattoos.clone();
+                let list = self.have(7);
                 let now = self.band.and_then(|i| match self.shown.coat.layers.get(i) { Some(Layer::Tattoo { kind, hue, size, turn, times, .. }) => Some((i, *kind, *hue, *size, *turn, *times)), _ => None });
                 if let Some(kind) = self.strip("tattoos", rect(r.x, r.y, r.w, 46.0), 1, &list, now.map(|n| n.1)) {
                     self.remember();
@@ -1689,7 +1976,7 @@ impl App {
                 if let Some(v) = self.ui.slider(&g.gl, id("repeat"), rect(r.x + half + 18.0, r.y + 104.0, half, 40.0), self.lang.t("count"), n, 11, None) { self.repeat = (1.0 + v * 11.0).round() as u8; }
             }
             Tool::Finish => {
-                let list = self.save.finishes.clone();
+                let list = self.have(2);
                 let wide = (r.w - 24.0) / 4.0;
                 for i in 0..8usize {
                     let q = rect(r.x + (wide + 8.0) * (i % 4) as f32, r.y + 4.0 + 72.0 * (i / 4) as f32, wide, 64.0);
@@ -1710,6 +1997,30 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Clay from other places. What is not there yet can be seen in the shop.
+    fn clays(&mut self, g: &mut Gfx, r: Rect) {
+        let t = self.ui.theme;
+        let have = self.have(9);
+        let wide = (r.w - 24.0) / 4.0;
+        for i in 0..paint::CLAYS as u8 {
+            let q = rect(r.x + (wide + 8.0) * i as f32, r.y + 4.0, wide, 92.0);
+            let (p, click) = self.ui.press(id("clay") ^ (i as u64 + 1) << 8, q);
+            let (on, own) = (self.shown.clay == i, have.contains(&i));
+            let k = q.scale(1.0 - 0.06 * p);
+            self.ui.slab(k, 18.0, if on { t.accent } else { t.key });
+            self.ware(g, 9, i, rect(k.mid()[0] - 20.0, k.y + 11.0, 40.0, 40.0));
+            if !own { self.ui.icon(Icon::Plus, [k.mid()[0] + 21.0, k.y + 17.0], 19.0, t.soft); }
+            self.ui.label(&g.gl, self.lang.t(CLAY[i as usize]), k.mid()[0], k.y + 72.0, 12.5, wide - 8.0, Face::Head, Align::Center, if on { t.on_accent } else if own { t.ink } else { t.soft });
+            if !click { continue }
+            if own {
+                self.remember();
+                self.alter(true, |w| w.clay = i);
+                self.squash.v += 3.0;
+                self.ui.cue(Cue::Dip);
+            } else { self.shop = 6; self.sheet(Sheet::Shop); self.try_on(9, i, price::clay(i)); }
         }
     }
 
@@ -1762,7 +2073,9 @@ impl App {
 
     /// A colour which can be seen on the vase: the last one, or the most different.
     fn contrast(&self) -> Hue {
+        let clay = paint::clay_rgb(self.shown.clay);
         match self.shown.coat.base {
+            None if paint::difference(self.hue.rgb(), clay) < 0.15 => Hue::new(*self.save.pigments.iter().max_by(|x, y| paint::difference(Hue::new(**x).rgb(), clay).total_cmp(&paint::difference(Hue::new(**y).rgb(), clay))).unwrap()),
             Some(b) if b.distance(self.hue) < 0.15 => Hue::new(*self.save.pigments.iter().max_by(|x, y| Hue::new(**x).distance(b).total_cmp(&Hue::new(**y).distance(b))).unwrap()),
             _ => self.hue,
         }
@@ -1951,10 +2264,17 @@ impl App {
         let y = r.y + 226.0;
         let label = self.lang.t("earned");
         let lw = self.ui.width(label, 16.0, Face::Text);
-        let cx = r.mid()[0] - (lw + 90.0) * 0.5;
+        let cx = r.mid()[0] - (lw + 90.0) * 0.5 - if gifts(&self.shown, &o).is_empty() { 0.0 } else { 34.0 };
         self.ui.text(&g.gl, label, cx, y, 16.0, Face::Text, Align::Left, t.soft);
         self.ui.icon(Icon::Coin, [cx + lw + 24.0, y], 30.0, t.gold);
         self.ui.text(&g.gl, &format!("+{shown}"), cx + lw + 44.0, y, 24.0, Face::Head, Align::Left, t.ink);
+        // Why it is more than usual.
+        for (i, (icon, much)) in gifts(&self.shown, &o).into_iter().enumerate() {
+            let q = rect(r.x + w - 74.0, y - 16.0 - 27.0 * i as f32, 62.0, 24.0);
+            self.ui.flat(q, 9.0, t.key);
+            self.ui.icon(icon, [q.x + 14.0, q.mid()[1]], 18.0, if i == 0 { t.gold } else { t.main });
+            self.ui.text(&g.gl, &format!("+{}%", (much * 100.0).round()), q.x + 26.0, q.mid()[1], 12.5, Face::Head, Align::Left, t.ink);
+        }
         if self.ui.button(&g.gl, id("done"), rect(x + 24.0, r.y + h - 84.0, w - 48.0, 62.0), Some(Icon::Check), self.lang.t("next"), t.main, t.on_main) { self.score = None; self.go(Screen::Home); }
         (self.ui.alpha, self.ui.shift) = (1.0, [0.0; 2]);
         self.look_around();
@@ -2072,7 +2392,7 @@ impl App {
         let k = self.ui.spring(id("sheet"), if open { 1.0 } else { 0.0 }, (300.0, 27.0));
         if k < 0.004 && !open {
             // Also when the shop was pulled away with a card in it.
-            if self.tried.take().is_some() { self.rewish = true; }
+            if self.tried.take().is_some() || std::mem::take(&mut self.peek) { self.rewish = true; }
             return;
         }
         self.ui.live = open && self.reveal.is_none();
@@ -2083,7 +2403,7 @@ impl App {
         let (x, w) = self.column();
         let top = self.ui.safe[1] + 40.0;
         let tall = self.ui.h - top;
-        let h = match which { Sheet::Settings => 568.0f32, Sheet::Languages => 490.0, Sheet::Shop => tall, Sheet::Wish => 470.0, _ => 226.0 }.min(tall) + self.ui.safe[3];
+        let h = match which { Sheet::Settings => 568.0f32, Sheet::Languages => 490.0, Sheet::Shop => tall, Sheet::Wish => 470.0, Sheet::Daily => 566.0, Sheet::Shelf => 470.0, _ => 226.0 }.min(tall) + self.ui.safe[3];
         // A drag at the top pulls the sheet away.
         let handle = id("handle") | 1 << 41;
         let y0 = self.ui.h - h;
@@ -2101,13 +2421,16 @@ impl App {
             Sheet::Settings => self.settings(g, body),
             Sheet::Languages => self.languages(g, body),
             Sheet::Shop => self.shop(g, body),
+            Sheet::Daily => self.today_sheet(g, body),
+            Sheet::Shelf => self.shelf_sheet(g, body),
             Sheet::Leave => {
                 self.ui.label(&g.gl, self.lang.t("leave"), body.mid()[0], body.y + 40.0, 22.0, body.w - 20.0, Face::Head, Align::Center, t.ink);
                 let bw = (body.w - 12.0) * 0.5;
                 if self.ui.button(&g.gl, id("yes"), rect(body.x, body.y + 98.0, bw, 60.0), None, self.lang.t("leave_yes"), t.key, t.ink) {
                     self.save.work = None;
+                    let next = self.leaving.take();
                     self.sheet(Sheet::None);
-                    if self.screen == Screen::Orders && !self.save.orders.is_empty() {
+                    if let Some(o) = next { self.begin(Some(o)); } else if self.screen == Screen::Orders && !self.save.orders.is_empty() {
                         let o = self.save.orders.remove(self.order_at.min(self.save.orders.len() - 1));
                         self.order_at = 0;
                         self.begin(Some(o));
@@ -2147,6 +2470,92 @@ impl App {
         self.ui.live = open;
     }
 
+    /// The one vase which everybody makes today.
+    fn today_sheet(&mut self, g: &mut Gfx, r: Rect) {
+        let t = self.ui.theme;
+        self.ui.label(&g.gl, self.lang.t("daily"), r.x, r.y + 20.0, 25.0, r.w - 60.0, Face::Head, Align::Left, t.ink);
+        if self.ui.key(id("close"), rect(r.x + r.w - 42.0, r.y, 42.0, 42.0), Icon::Close, t.key, t.ink) { return self.sheet(Sheet::None) }
+        let end = self.ui.paragraph(&g.gl, self.lang.t("daily_text"), rect(r.x, r.y + 50.0, r.w, 0.0), 14.5, Face::Text, Align::Left, t.soft);
+        let top = r.y + 50.0 + end.max(20.0) + 8.0;
+        let field = rect(r.x, top, r.w, (r.y + r.h - 144.0 - top).max(120.0));
+        self.ui.slab(field, 24.0, t.key);
+        if let (Some(c), true) = (&g.card, self.peek) {
+            let ih = field.h - 8.0;
+            self.ui.image(c.t, rect(field.mid()[0] - ih * 0.41, field.y + 4.0, ih * 0.82, ih), [0.0, 0.0, 1.0, 1.0]);
+        }
+        let y = field.y + field.h + 24.0;
+        let [last, best, row] = self.save.daily;
+        let today = self.today();
+        let done = last == today;
+        let left = 86_400 - (self.now as u64 % 86_400);
+        let row = if last + 1 >= today { row } else { 0 };
+        let lines = [
+            if done { format!("{}: {best}%", self.lang.t("daily_best")) } else { format!("+{}", self.daily.pay) },
+            format!("{}: {row}", self.lang.t("daily_row")),
+        ];
+        let half = r.w * 0.5;
+        for (i, s) in lines.iter().enumerate() {
+            let x = r.x + half * i as f32;
+            self.ui.icon([if done { Icon::Star } else { Icon::Coin }, Icon::Flame][i], [x + 12.0, y], 22.0, [t.gold, t.main][i]);
+            self.ui.label(&g.gl, s, x + 28.0, y, 14.5, half - 34.0, Face::Head, Align::Left, t.ink);
+        }
+        let s = format!("{} {}:{:02}", self.lang.t("daily_next"), left / 3600, left / 60 % 60);
+        self.ui.label(&g.gl, &s, r.mid()[0], y + 27.0, 13.5, r.w - 10.0, Face::Text, Align::Center, t.soft);
+        if self.ui.button(&g.gl, id("dailygo"), rect(r.x, r.y + r.h - 72.0, r.w, 60.0), Some(if done { Icon::Refresh } else { Icon::Wheel }), self.lang.t("daily_go"), t.main, t.on_main) {
+            // Whoever is at it already goes on with it.
+            match self.save.work.as_ref().map(|w| w.order.as_ref().is_some_and(|o| o.day == today)) {
+                Some(true) => { self.sheet(Sheet::None); self.go(Screen::Work); }
+                Some(false) => { self.leaving = Some(self.daily.clone()); self.sheet(Sheet::Leave); }
+                None => { self.sheet(Sheet::None); self.begin(Some(self.daily.clone())); }
+            }
+        }
+    }
+
+    /// The kept vases: tapping two of them lets them change places.
+    fn shelf_sheet(&mut self, g: &mut Gfx, r: Rect) {
+        let t = self.ui.theme;
+        self.ui.label(&g.gl, self.lang.t("shelf"), r.x, r.y + 20.0, 25.0, r.w - 60.0, Face::Head, Align::Left, t.ink);
+        if self.ui.key(id("close"), rect(r.x + r.w - 42.0, r.y, 42.0, 42.0), Icon::Close, t.key, t.ink) { return self.sheet(Sheet::None) }
+        let n = self.save.shelf.iter().flatten().count();
+        self.ui.paragraph(&g.gl, self.lang.t(if n == 6 { "shelf_full" } else { "shelf_text" }), rect(r.x, r.y + 50.0, r.w, 0.0), 14.5, Face::Text, Align::Left, t.soft);
+        let top = r.y + 98.0;
+        let (gw, gh) = ((r.w - 20.0) / 3.0, (r.y + r.h - 84.0 - top - 10.0) * 0.5);
+        for i in 0..6 {
+            let q = rect(r.x + (gw + 10.0) * (i % 3) as f32, top + (gh + 10.0) * (i / 3) as f32, gw, gh);
+            let (p, click) = self.ui.press(id("kept") ^ (i as u64 + 1) << 8, q);
+            let on = self.ui.spring(id("kepton") ^ (i as u64 + 1) << 8, if self.chosen == Some(i) { 1.0 } else { 0.0 }, SNAPPY).clamp(0.0, 1.0);
+            let k = q.scale(1.0 - 0.05 * p);
+            if on > 0.02 { self.ui.flat(k.grow(3.0 * on), 21.0, t.accent); }
+            self.ui.slab(k, 18.0, t.key);
+            let full = self.save.shelf[i].is_some();
+            match &g.shelf {
+                Some((pic, _)) if full => {
+                    let s = k.w.min(k.h) - 4.0;
+                    let (u, v) = ((i % 4) as f32 * 0.25, (i / 4) as f32 * 0.5);
+                    self.ui.image(pic.t, rect(k.mid()[0] - s * 0.5, k.mid()[1] - s * 0.5, s, s), [u, v, u + 0.25, v + 0.5]);
+                }
+                _ => self.ui.icon(Icon::Vase, k.mid(), 38.0, mix(t.key, t.ink, 0.14)),
+            }
+            if click {
+                match self.chosen {
+                    Some(c) if c != i => { self.save.shelf.swap(c, i); self.chosen = None; self.store = 9.0; self.ui.cue(Cue::Stamp); }
+                    Some(_) => self.chosen = None,
+                    None => if full { self.chosen = Some(i); self.ui.cue(Cue::Toggle); },
+                }
+            }
+        }
+        let b = rect(r.x, r.y + r.h - 72.0, r.w, 60.0);
+        let some = self.chosen.filter(|c| self.save.shelf[*c].is_some());
+        let (back, ink) = if some.is_some() { (t.main, t.on_main) } else { (mix(t.key, t.panel, 0.4), t.soft) };
+        if self.ui.button(&g.gl, id("keptsell"), b, Some(Icon::Gavel), self.lang.t("to_auction"), back, ink) {
+            if let Some(v) = some.and_then(|c| self.save.shelf[c].take()) {
+                self.chosen = None;
+                self.sheet(Sheet::None);
+                self.to_hall(v);
+            } else { self.ui.cue(Cue::Refuse); }
+        }
+    }
+
     fn settings(&mut self, g: &mut Gfx, r: Rect) {
         let t = self.ui.theme;
         self.ui.label(&g.gl, self.lang.t("settings"), r.x, r.y + 20.0, 25.0, r.w - 60.0, Face::Head, Align::Left, t.ink);
@@ -2156,7 +2565,9 @@ impl App {
         if self.ui.choice(&g.gl, id("theme"), seg, &items, usize::from(self.save.dark)).is_some() { self.flip = Some((self.ui.p.at, Flip::Theme)); }
         let items = [(Some(Icon::Tree), self.lang.t("nature")), (Some(Icon::House), self.lang.t("workshop"))];
         if self.ui.choice(&g.gl, id("place"), rect(r.x, r.y + 118.0, r.w, 54.0), &items, usize::from(self.save.indoors)).is_some() { self.flip = Some((self.ui.p.at, Flip::Place)); }
-        let y = r.y + 186.0;
+        let seasons = [Icon::Day, Icon::Flower, Icon::Sun, Icon::Leaf, Icon::Snow].map(|i| (Some(i), ""));
+        if let Some(i) = self.ui.choice(&g.gl, id("season"), rect(r.x, r.y + 180.0, r.w, 48.0), &seasons, self.save.season as usize) { self.save.season = i as u8; self.told.1 = 0.0; }
+        let y = r.y + 240.0;
         let half = (r.w - 18.0) * 0.5;
         for (i, (icon, s)) in [(Icon::Note, "music"), (Icon::Sound, "sound")].into_iter().enumerate() {
             let q = rect(r.x + (half + 18.0) * i as f32, y, half, 40.0);
@@ -2164,19 +2575,19 @@ impl App {
             self.ui.icon(icon, [q.x + 13.0, q.y + 24.0], 27.0, t.accent);
             if let Some(v) = self.ui.slider(&g.gl, id("volume") ^ (i as u64) << 8, rect(q.x + 34.0, q.y, q.w - 34.0, 40.0), self.lang.t(s), v, 0, None) { if i == 0 { self.save.music = v } else { self.save.sound = v } }
         }
-        let mut y = r.y + 244.0;
+        let mut y = r.y + 296.0;
         // Rows which open something.
         let name = LANGS[self.lang.at].1;
         let rows = [(Icon::Globe, "language", 0), (Icon::Shake, "haptics", 1), (Icon::Finger, "again", 2)];
         for (icon, s, what) in rows {
-            let q = rect(r.x, y, r.w, 52.0);
+            // The first two share a row.
+            let q = if what == 2 { rect(r.x, y, r.w, 52.0) } else { rect(r.x + (half + 18.0) * what as f32 - 4.0 * what as f32, y, half + 4.0, 52.0) };
             let (p, click) = self.ui.press(id("row") ^ (what as u64) << 8, q);
             self.ui.slab(q.scale(1.0 - 0.025 * p), 20.0, t.key);
-            self.ui.icon(icon, [q.x + 30.0, q.mid()[1]], 28.0, t.accent);
-            self.ui.label(&g.gl, self.lang.t(s), q.x + 56.0, q.mid()[1], 16.0, q.w - 180.0, Face::Head, Align::Left, t.ink);
+            self.ui.icon(icon, [q.x + 26.0, q.mid()[1]], 27.0, t.accent);
+            self.ui.label(&g.gl, if what == 0 { name } else { self.lang.t(s) }, q.x + 47.0, q.mid()[1], 15.5, q.w - if what == 1 { 116.0 } else { 80.0 }, Face::Head, Align::Left, t.ink);
             match what {
-                0 => { self.ui.text(&g.gl, name, q.x + q.w - 40.0, q.mid()[1], 15.0, Face::Text, Align::Right, t.soft); self.ui.icon(Icon::Forward, [q.x + q.w - 22.0, q.mid()[1]], 18.0, t.soft); }
-                1 => {
+                                1 => {
                     let on = self.ui.spring(id("switch"), if self.save.haptics { 1.0 } else { 0.0 }, BOUNCY);
                     let b = rect(q.x + q.w - 68.0, q.mid()[1] - 15.0, 54.0, 30.0);
                     self.ui.flat(b, 15.0, mix(mix(t.key, t.ink, 0.25), t.accent, on.clamp(0.0, 1.0)));
@@ -2191,7 +2602,7 @@ impl App {
                     _ => { self.save.lesson = 0; self.sheet(Sheet::None); self.go(Screen::Story(0)); }
                 }
             }
-            y += 60.0;
+            if what > 0 { y += 60.0; }
         }
         if self.check.is_some() { self.update_pill(g, rect(r.x, y, r.w, 48.0)); }
         y += 60.0;
@@ -2233,7 +2644,7 @@ impl App {
 
     fn goods(&mut self, g: &mut Gfx, r: Rect) {
         let t = self.ui.theme;
-        self.ui.label(&g.gl, self.lang.t(SHELVES[self.shop.min(5)].1), r.x, r.y + 21.0, 27.0, r.w - 170.0, Face::Head, Align::Left, t.ink);
+        self.ui.label(&g.gl, self.lang.t(SHELVES[self.shop.min(6)].1), r.x, r.y + 21.0, 27.0, r.w - 170.0, Face::Head, Align::Left, t.ink);
         if self.ui.key(id("close"), rect(r.x + r.w - 42.0, r.y, 42.0, 42.0), Icon::Close, t.key, t.ink) { self.learn("l_shop"); return self.sheet(Sheet::None) }
         let s = format!("{}", self.coins.round() as u32);
         let cw = self.ui.width(&s, 18.0, Face::Head);
@@ -2248,6 +2659,7 @@ impl App {
             2 => (0..tattoo::COUNT as u8).map(|i| (7, i, price::tattoo(i))).collect(),
             3 => (0..7).map(|i| (2, i, price::finish(i))).collect(),
             4 => (0..RELIEFS as u8).map(|i| (8, i, price::relief(i))).collect(),
+            6 => (0..paint::CLAYS as u8).map(|i| (9, i, price::clay(i))).collect(),
             _ => (0..4).flat_map(|k| (1..PARTS[k] as u8).map(move |i| (3 + k, i, price::part(k, i)))).collect(),
         };
         let goods: Vec<_> = { let mut g = goods; g.sort_by_key(|x| self.owns(x.0, x.1)); g };
@@ -2272,7 +2684,7 @@ impl App {
             self.ui.slab(k, 24.0, if own { mix(t.panel, t.key, 0.5) } else { t.key });
             let pic = rect(k.x + k.w * 0.18, k.y + 10.0, k.w * 0.64, k.w * 0.64);
             self.ware(g, kind, i, pic);
-            if kind == 2 { self.ui.label(&g.gl, self.lang.t(FINISH[i as usize]), k.mid()[0], k.y + k.w * 0.80, 13.0, k.w - 12.0, Face::Head, Align::Center, t.ink); }
+            if matches!(kind, 2 | 9) { self.ui.label(&g.gl, self.lang.t(if kind == 9 { CLAY[i as usize] } else { FINISH[i as usize] }), k.mid()[0], k.y + k.w * 0.80, 13.0, k.w - 12.0, Face::Head, Align::Center, t.ink); }
             let y = k.y + k.h - 20.0;
             self.ui.icon(Icon::Eye, [k.x + k.w - 19.0, y], 21.0, t.soft);
             if own {
@@ -2299,6 +2711,12 @@ impl App {
             2 => self.ui.icon([Icon::Ball, Icon::Drop, Icon::Sparkle, Icon::Pattern, Icon::Coin, Icon::Moon, Icon::Star][i as usize], pic.mid(), pic.w * 0.85, t.accent),
             7 => self.ui.tattoo(i, pic.grow(6.0), t.ink),
             8 => self.ui.relief(i, pic.grow(4.0), t.ink),
+            9 => {
+                let c = paint::clay_rgb(i);
+                self.ui.shadow(pic, pic.w * 0.5, 8.0, 0.25);
+                self.ui.slab(pic, pic.w * 0.5, [c[0], c[1], c[2], 1.0]);
+                if i == 3 { for (x, y, s) in [(-0.2, -0.16, 0.36), (0.17, 0.05, 0.28), (-0.08, 0.24, 0.24)] { self.ui.icon(Icon::Sparkle, [pic.mid()[0] + pic.w * x, pic.mid()[1] + pic.w * y], pic.w * s, rgb(0xFFF0C8)); } }
+            }
             _ => self.thumb(g, pic.grow(9.0), kind - 3, i),
         }
     }
@@ -2356,7 +2774,7 @@ impl App {
         self.ui.label(&g.gl, s, field.mid()[0] - sw * 0.5 + 12.0, y, 14.0, field.w - 60.0, Face::Text, Align::Left, t.soft);
         let y = field.y + field.h;
         let keys = rect(c.x + 14.0, c.y + h - 74.0, w - 28.0, 60.0);
-        let what = self.lang.t(match kind { 2 => FINISH[i as usize], 3..=6 => PART[kind - 3], 0 => "color", 1 => "pattern", 7 => "tattoo", _ => "carve" });
+        let what = self.lang.t(match kind { 9 => CLAY[i as usize], 2 => FINISH[i as usize], 3..=6 => PART[kind - 3], 0 => "color", 1 => "pattern", 7 => "tattoo", _ => "carve" });
         if own {
             self.ui.label(&g.gl, what, c.mid()[0], y + 34.0, 21.0, w - 40.0, Face::Head, Align::Center, t.ink);
             self.ui.icon(Icon::Check, [c.mid()[0], y + 66.0], 24.0, t.accent);
@@ -2392,7 +2810,7 @@ impl App {
             return;
         }
         self.save.coins -= cost;
-        match kind { 0 => self.save.pigments.push(i), 1 => self.save.patterns.push(i), 2 => self.save.finishes.push(i), 7 => self.save.tattoos.push(i), 8 => self.save.carves.push(i), k => self.save.parts[k - 3].push(i) }
+        match kind { 0 => self.save.pigments.push(i), 1 => self.save.patterns.push(i), 2 => self.save.finishes.push(i), 7 => self.save.tattoos.push(i), 8 => self.save.carves.push(i), 9 => self.save.clays.push(i), k => self.save.parts[k - 3].push(i) }
         self.ui.cue(Cue::Coin);
         self.ui.cue(Cue::Pop);
         self.store = 9.0;
@@ -2401,7 +2819,7 @@ impl App {
     }
 
     fn owns(&self, kind: usize, i: u8) -> bool {
-        match kind { 0 => self.save.pigments.contains(&i), 1 => self.save.patterns.contains(&i), 2 => self.save.finishes.contains(&i), 7 => self.save.tattoos.contains(&i), 8 => self.save.carves.contains(&i), k => self.save.parts[k - 3].contains(&i) }
+        match kind { 0 => self.save.pigments.contains(&i), 1 => self.save.patterns.contains(&i), 2 => self.save.finishes.contains(&i), 7 => self.save.tattoos.contains(&i), 8 => self.save.carves.contains(&i), 9 => self.save.clays.contains(&i), k => self.save.parts[k - 3].contains(&i) }
     }
 
     // Lessons on the screen ----------------------------------------------------
@@ -2472,12 +2890,12 @@ impl App {
         // Relief takes longer, so a moving finger does not ask for it in every frame.
         self.cut_wait -= self.ui.dt;
         if self.recut && self.cut_wait <= 0.0 {
-            g.main.canvas.carve(&self.shown.carve);
+            g.main.canvas.carve(&self.shown);
             self.recut = false;
             self.cut_wait = if g.scene.good { 0.03 } else { 0.12 };
         }
         (self.remesh, self.repaint) = (false, false);
-        let wish = if let Some((_, v)) = &self.tried { Some(v.clone()) } else if self.screen == Screen::Work { self.save.work.as_ref().and_then(|w| w.order.as_ref()).map(|o| o.vase.clone()) } else { None };
+        let wish = if let Some((_, v)) = &self.tried { Some(v.clone()) } else if self.peek { Some(self.daily.vase.clone()) } else if self.screen == Screen::Work { self.save.work.as_ref().and_then(|w| w.order.as_ref()).map(|o| o.vase.clone()) } else { None };
         if let Some(v) = &wish {
             if self.rewish {
                 g.wish.dress(&g.gl, v);
@@ -2487,6 +2905,10 @@ impl App {
         }
         let asked = self.score.as_ref().map(|s| &s.2).or(self.save.work.as_ref().and_then(|w| w.order.as_ref())).is_some_and(|o| o.vase.parts.iter().any(|p| *p != 0));
         if g.thumbs.is_none() && (matches!(self.tool, Tool::Parts | Tool::Form) || self.sheet == Sheet::Shop || asked) { self.draw_thumbs(g); }
+        if self.last_sheet == Sheet::Shelf && self.sheet == Sheet::Shelf && g.shelf.as_ref().is_none_or(|s| s.1 != self.save.shelf) && g.scene.settled(&self.save.shelf) {
+            let t = g.shelf.take().map(|s| s.0).or_else(|| Target::new(&g.gl, 1024, 512));
+            if let Some(t) = t { g.scene.portraits(&g.gl, &t); g.shelf = Some((t, self.save.shelf.clone())); }
+        }
         let view = self.view();
         let gl = &g.gl;
         unsafe {
@@ -2505,6 +2927,7 @@ impl App {
             let shade = (1.0 - self.lift.x * 3.0).clamp(0.0, 1.0) * 0.62;
             if shade > 0.01 { g.scene.shadow(gl, &view, vec3(0.0, room::TABLE, 0.0), self.shown.r[0].max(0.05), shade); }
             g.scene.vase(gl, &view, &mut g.main, &self.shown, &self.look, turn(at, self.angle), [1.0 + k, 1.0 - k * 0.5], 0.0);
+            if !g.life.leg.i.is_empty() { g.scene.furry(gl, &view, &g.life.leg, vec3(0.4, -0.7, 0.0)); }
         }
         self.ui.end(gl);
     }
@@ -2577,25 +3000,34 @@ impl App {
             a.save.tattoos = (0..tattoo::COUNT as u8).collect();
             a.save.carves = (0..RELIEFS as u8).collect();
             a.save.parts = PARTS.map(|n| (0..n as u8).collect());
+            a.save.clays = (0..paint::CLAYS as u8).collect();
         };
         let (what, extra) = what.split_once(':').unwrap_or((what, ""));
         if what != "lesson" && what != "story" { self.save.lesson = (1 << LESSONS.len()) - 1; }
         if extra.contains("rich") { all(self); self.save.coins = 640; self.save.done = 9; self.save.orders.clear(); for _ in 0..3 { let o = Order::random(&mut self.rng, &self.save); self.save.orders.push(o); } }
         if extra.contains("cat") { self.cat = Some(extra.to_string()); }
         if extra.contains("indoors") { self.save.indoors = true; if let Some(g) = &mut self.gfx { g.scene.place = Place::Workshop; } }
+        for (i, name) in ["spring", "summer", "autumn", "winter"].into_iter().enumerate() { if extra.contains(name) {
+            self.save.season = i as u8 + 1;
+            self.forced = Some(nature::weather(i as u8, (0..).map(|k| k * 420).find(|k| nature::weather(i as u8, *k).grey() == 0.0).unwrap()));
+        } }
+        if let Some(w) = &mut self.forced { if extra.contains("rain") { w.rain = 1.0; } if extra.contains("snow") { w.snow = 1.0; } self.weather = *w; }
+        if extra.contains("kept") { for i in 0..if extra.contains("some") { 3 } else { 6 } { let v = Order::daily(20_000 + i as u32 * 7).vase; self.save.shelf[i] = Some(v); } }
         let order = self.save.orders.first().cloned();
         match what {
+            "daily" => { self.go(Screen::Home); (self.peek, self.rewish) = (true, true); if extra.contains("done") { self.save.daily = [self.today(), 94, 3]; } self.sheet(Sheet::Daily); }
+            "shelf" => { self.go(Screen::Home); self.chosen = Some(1); self.sheet(Sheet::Shelf); }
             "intro" => return,
             "story" => self.screen = Screen::Story(0),
             "home" => { self.save.done += extra.chars().find_map(|c| c.to_digit(10)).unwrap_or(0); self.go(Screen::Home) }
             "orders" => self.go(Screen::Orders),
             "empty" => { self.save.orders.clear(); self.save.wait = 90.0; self.go(Screen::Orders); }
-            "shop" => { self.go(Screen::Home); self.shop = extra.chars().find_map(|c| c.to_digit(10)).unwrap_or(0) as usize; self.sheet(Sheet::Shop); if extra.contains("try") { let (k, i, c) = [(0, 13, 45), (1, 7, 54), (7, 9, 67), (2, 5, 160), (8, 6, 86), (3, 2, 77)][self.shop.min(5)]; self.try_on(k, i, c); } }
+            "shop" => { self.go(Screen::Home); self.shop = extra.chars().find_map(|c| c.to_digit(10)).unwrap_or(0) as usize; self.sheet(Sheet::Shop); if extra.contains("try") { let (k, i, c) = [(0, 13, 45), (1, 7, 54), (7, 9, 67), (2, 5, 160), (8, 6, 86), (3, 2, 77), (9, 3, 220)][self.shop.min(6)]; self.try_on(k, i, c); } }
             "settings" => { self.go(Screen::Home); self.sheet(Sheet::Settings); }
             "languages" => { self.go(Screen::Home); self.sheet(Sheet::Languages); }
             "leave" => { self.go(Screen::Home); self.sheet(Sheet::Leave); }
-            "work" | "lesson" | "kiln" | "paint" | "wish" | "result" | "auction" => {
-                self.begin(if what == "auction" { None } else { order.clone() });
+            "work" | "lesson" | "kiln" | "paint" | "wish" | "result" | "auction" | "mend" => {
+                self.begin(if what == "auction" || extra.contains("free") { None } else { order.clone() });
                 let i = extra.chars().find_map(|c| c.to_digit(10)).unwrap_or(0) as usize;
                 if what == "wish" { self.sheet(Sheet::Wish); }
                 if extra.contains("shop") { self.sheet(Sheet::Shop); self.try_on(0, 13, 45); }
@@ -2605,20 +3037,25 @@ impl App {
                     if extra.contains("rich") && !extra.contains("bare") { let v = order.clone().unwrap().vase; self.alter(true, |w| { w.r = v.r; w.height = v.height; w.sides = v.sides; w.facet = v.facet; w.twist = v.twist; w.parts = v.parts; w.carve = v.carve; }); self.recut = true; }
                     self.band = self.last_of();
                 }
+                if extra.contains("paw") { (self.cat_due, self.spin) = (Some(0.3), 0.0); }
+                if extra.contains("clay") { self.form_tab = 2; let k = order.as_ref().map_or(1, |_| i as u8 % 4); self.alter(true, |w| { w.form(1); w.clay = k; }); self.tool = Tool::Form; }
                 if what == "kiln" { self.lift.x = 0.0; self.start_baking(); }
-                if matches!(what, "paint" | "result" | "auction") {
+                if matches!(what, "paint" | "result" | "auction" | "mend") {
                     let mut v = order.unwrap().vase;
                     if what == "paint" && !extra.contains("done") { v.coat = Default::default(); }
                     // Something is missing.
                     if extra.contains("lost") { (v.parts, v.coat.layers) = ([0; 4], Vec::new()); v.carve.clear(); }
+                    if extra.contains("clay") { (v.clay, v.coat) = (i as u8 % 4, Default::default()); v.carve.clear(); }
+                    if extra.contains("gold") || what == "mend" { v.cracks = kiln::split(&v, -self.angle / TAU, &mut self.rng); }
+                    if extra.contains("gold") { for c in &mut v.cracks { c.gold = if what == "mend" { 0b11111 } else { u32::MAX }; } v.paw = Some([0.5, 0.4]); }
                     let w = self.save.work.as_mut().unwrap();
-                    (w.vase, w.stage) = (v, Stage::Paint);
+                    (w.vase, w.stage) = (v, if what == "mend" { Stage::Mend } else { Stage::Paint });
                     self.lift.x = 0.0;
                     self.show_work();
                     self.tool = PAINTING[i % 5].0;
                     if extra.contains("zone") { self.layer_of_color = 1; }
                     self.band = self.last_of();
-                    if what != "paint" { self.hand_over(); }
+                    if !matches!(what, "paint" | "mend") { self.hand_over(); }
                 }
             }
             _ => {}
@@ -2668,6 +3105,18 @@ impl App {
     }
 }
 
+/// Seconds since 1970 by the clock of the device.
+fn clock() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// What is paid on top: gold in the cracks for everybody, the print of a paw for those who love cats.
+fn gifts(v: &Vase, o: &Order) -> Vec<(Icon, f32)> {
+    let gold = (!v.cracks.is_empty()).then_some((Icon::Sparkle, 0.30));
+    let paw = (v.paw.is_some() && o.loves_cats()).then_some((Icon::Paw, 0.20));
+    gold.into_iter().chain(paw).collect()
+}
+
 /// Where on the wall is most room next to what is there already.
 fn roomy(taken: &[f32]) -> f32 {
     let room = |v: f32| taken.iter().map(|t| (t - v).abs()).fold(0.6, f32::min) + 0.001 * (1.0 - (v - 0.5).abs());
@@ -2675,7 +3124,7 @@ fn roomy(taken: &[f32]) -> f32 {
 }
 
 const NAMES: [&str; PEOPLE] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"];
-const STORY: [&str; order::STORIES] = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13", "s14", "s15", "s16", "s17", "s18", "s19"];
+const STORY: [&str; order::STORIES + 4 * order::SEASONAL] = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13", "s14", "s15", "s16", "s17", "s18", "s19", "s20", "s21", "s22", "s23", "s24", "s25", "s26", "s27"];
 
 #[cfg(test)]
 mod tests {
@@ -2700,6 +3149,86 @@ mod tests {
         let tattoo = (0..tattoo::COUNT as u8).find(|i| !a.owns(7, *i)).unwrap();
         a.purchase(7, tattoo, 41);
         assert!(a.save.coins == 40 && !a.owns(7, tattoo));
+    }
+
+    #[test]
+    fn gold_and_paws_only_add() {
+        let mut a = App::new("en", "", 4);
+        let mut rng = Rng::new(9);
+        for k in 0..40 {
+            let mut o = Order::random(&mut rng, &a.save);
+            o.who = k % PEOPLE as u8;
+            let mut pay = [0; 2];
+            for (i, p) in pay.iter_mut().enumerate() {
+                let mut v = o.vase.clone();
+                if i == 1 { v.cracks = kiln::split(&v, 0.2, &mut rng); v.paw = Some([0.1, 0.5]); }
+                a.save.work = Some(Work { vase: v, stage: Stage::Paint, order: Some(o.clone()) });
+                let before = a.save.coins;
+                a.hand_over();
+                *p = a.save.coins - before;
+                assert_eq!(a.score.as_ref().unwrap().0.stars(), 5);
+            }
+            assert!(pay[1] as f32 > pay[0] as f32 * 1.25, "{pay:?}");
+        }
+    }
+
+    #[test]
+    fn the_vase_of_the_day_is_paid_once_and_counts_days() {
+        let mut a = App::new("en", "", 5);
+        let mut make = |day: u32| {
+            let o = Order::daily(day);
+            a.save.work = Some(Work { vase: o.vase.clone(), stage: Stage::Paint, order: Some(o.clone()) });
+            // Whatever it needs is there, also for a beginner.
+            assert!(o.vase.coat.layers.iter().all(|l| a.have(0).contains(&l.hue().id)) && a.have(2).contains(&o.vase.coat.finish) && a.have(9).contains(&o.vase.clay));
+            for k in 0..4 { assert!(a.have(3 + k).contains(&o.vase.parts[k])); }
+            let before = a.save.coins;
+            a.hand_over();
+            (a.save.coins - before, a.save.daily)
+        };
+        let (first, again, next, late) = (make(20_500), make(20_500), make(20_501), make(20_510));
+        assert!(again.0 * 4 < first.0 && first.1 == [20_500, 100, 1] && again.1[2] == 1);
+        assert!(next.1[2] == 2 && late.1[2] == 1);
+        // Afterwards it is given back.
+        assert_eq!(a.have(9), vec![0]);
+    }
+
+    #[test]
+    fn a_burst_vase_waits_for_gold() {
+        let mut a = App::new("en", "", 7);
+        // Never the first ones.
+        for _ in 0..60 { a.begin(None); a.start_baking(); assert!(!a.burst && a.cat_due.is_none()); }
+        a.save.done = 3;
+        let mut bursts = 0;
+        for _ in 0..200 {
+            a.begin(None);
+            a.start_baking();
+            for _ in 0..400 { if a.stage() == Some(Stage::Bake) { a.bake(1.0 / 60.0); } }
+            let w = a.save.work.as_ref().unwrap();
+            assert_eq!(w.stage, if a.burst { Stage::Mend } else { Stage::Paint });
+            assert_eq!(w.vase.cracks.is_empty(), !a.burst);
+            bursts += usize::from(a.burst);
+            // Whoever goes away finds it as it was.
+            if a.burst { assert_eq!(Save::read(&a.save.text(), "en").work.unwrap().stage, Stage::Mend); }
+        }
+        assert!((20..65).contains(&bursts), "{bursts}");
+        // And all alike for the vase of the day.
+        for d in 0..60 { a.begin(Some(Order::daily(20_000 + d))); a.start_baking(); assert!(!a.burst); }
+    }
+
+    #[test]
+    fn vases_can_be_kept_until_the_shelf_is_full() {
+        let mut a = App::new("en", "", 6);
+        for i in 0..7 {
+            let mut v = Vase::lump();
+            v.form(i);
+            a.save.work = Some(Work { vase: v, stage: Stage::Paint, order: None });
+            a.keep();
+        }
+        // The seventh is not lost.
+        assert!(a.save.shelf.iter().all(Option::is_some) && a.save.work.is_some() && a.sheet == Sheet::Shelf);
+        let v = a.save.shelf[2].take().unwrap();
+        a.to_hall(v);
+        assert!(a.screen == Screen::Auction && a.save.work.is_some());
     }
 
     #[test]

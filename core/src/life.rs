@@ -2,6 +2,7 @@
 //! falling leaves, swinging boughs, and the clock in the workshop.
 
 use crate::audio::Cue;
+use crate::nature::Weather;
 use crate::rng::Rng;
 use crate::room::{self, Place};
 use crate::ui::Spring;
@@ -150,7 +151,10 @@ impl Cat {
 }
 
 pub struct Life { pub shapes: Shapes, /// The cat has a picture of its own, because it has fur.
-    pub body: Shapes, pub cat: Cat, time: f32, rng: Rng, birds: f32, pub calls: Vec<Cue> }
+    pub body: Shapes, pub cat: Cat, time: f32, rng: Rng, birds: f32, pub calls: Vec<Cue>,
+    pub weather: Weather,
+    /// A paw which reaches for the vase: where it touches, and how far it has come.
+    pub reach: Option<(Vec3, f32)>, pub leg: Shapes }
 
 /// How far the cat comes while each paw steps once, and the share of that time a paw stands.
 const STRIDE: f32 = 0.40;
@@ -171,7 +175,7 @@ impl Life {
     pub fn new(seed: u64) -> Life {
         let mut rng = Rng::new(seed ^ 0xCA7);
         let wait = rng.range(6.0, 13.0);
-        Life { shapes: Shapes::default(), body: Shapes::default(), cat: Cat { mood: Mood::Away, start: 0.0, dir: 1.0, way: 0.0, speed: 0.0, pace: 0.42, phase: 0.0, paws: Default::default(), sit: 0.0, groom: 0.0, stretch: 0.0, stop: 99.0, wait, look: Default::default(), aim: [0.0; 2], glance: 0.0, ears: Default::default(), tail: Default::default(), coat: rng.below(4) }, time: rng.range(0.0, 50.0), rng, birds: 4.0, calls: Vec::new() }
+        Life { shapes: Shapes::default(), body: Shapes::default(), cat: Cat { mood: Mood::Away, start: 0.0, dir: 1.0, way: 0.0, speed: 0.0, pace: 0.42, phase: 0.0, paws: Default::default(), sit: 0.0, groom: 0.0, stretch: 0.0, stop: 99.0, wait, look: Default::default(), aim: [0.0; 2], glance: 0.0, ears: Default::default(), tail: Default::default(), coat: rng.below(4) }, time: rng.range(0.0, 50.0), rng, birds: 4.0, calls: Vec::new(), weather: Weather::default(), reach: None, leg: Shapes::default() }
     }
 
     /// Path of the cat: height and depth.
@@ -285,6 +289,11 @@ impl Life {
 
     /// Builds everything anew for this moment.
     pub fn build(&mut self, place: Place, night: bool, clock: f32) {
+        self.leg.v.clear();
+        self.leg.i.clear();
+        self.leg.skin.clear();
+        if let Some((at, k)) = self.reach { leg(&mut self.leg, at, k, self.time, COATS[self.cat.coat % 4]); }
+        let w = self.weather;
         let s = &mut self.shapes;
         s.v.clear();
         s.i.clear();
@@ -301,10 +310,10 @@ impl Life {
             Place::Meadow => {
                 boughs(s, t, night);
                 if !night {
-                    if self.birds < 0.0 { birds(s, -self.birds, t); }
-                    for k in 0..3 { butterfly(s, k, t); }
+                    if self.birds < 0.0 && w.grey() < 0.3 { birds(s, -self.birds, t); }
+                    if w.warm > 0.5 && w.rain < 0.2 { for k in 0..3 { butterfly(s, k, t); } }
                 }
-                leaves(s, t, night);
+                leaves(s, t, night, &w);
             }
             Place::Workshop => {
                 pendulum(s, t, clock);
@@ -519,17 +528,43 @@ fn butterfly(s: &mut Shapes, k: usize, t: f32) {
     s.quad([p + fwd * 0.026, p + Vec3::Y * 0.003, p - fwd * 0.026, p - Vec3::Y * 0.003], [0.12, 0.09, 0.08], 0.0);
 }
 
-fn leaves(s: &mut Shapes, t: f32, night: bool) {
+/// The furry leg of a cat which sits beside the table, and wants to know what turns there.
+fn leg(s: &mut Shapes, at: Vec3, k: f32, t: f32, coat: [Rgb; 3]) {
+    let k = smooth(0.0, 1.0, k);
+    let away = vec3(at.x + 0.52, at.y - 0.10, at.z + 0.12);
+    let foot = away.lerp(at + vec3(0.018, 0.0, 0.020), k) + Vec3::Y * (0.07 * (k * PI).sin() + 0.002 * (t * 7.0).sin());
+    let top = foot.lerp(vec3(0.86, at.y - 0.20, at.z + 0.30), 0.98) + vec3(0.30 * (1.0 - k), 0.0, 0.0);
+    let line = [top, top.lerp(foot, 0.42) + vec3(0.0, 0.045, 0.0), top.lerp(foot, 0.80) + vec3(0.0, 0.028, 0.0), foot];
+    let way: Vec<Vec3> = (0..=22).map(|j| through(&line, j as f32 / 22.0)).collect();
+    s.hair = Some(0.75);
+    s.tube(&way, 14, |u| { let v = table(&[0.062, 0.058, 0.050, 0.042, 0.036, 0.034, 0.033], u); [v, v] }, |u, up| {
+        let stripe = smooth(0.25, 0.8, (u * 26.0 + up * 0.7).sin());
+        mix(mix(coat[0], coat[1], stripe * 0.7), coat[2], smooth(0.70, 0.86, u))
+    });
+    s.hair = Some(0.42);
+    let d = (foot - way[18]).normalize_or(-Vec3::X);
+    let side = d.cross(Vec3::Y).normalize_or(Vec3::Z);
+    let up = side.cross(d);
+    s.ball(foot, vec3(0.039, 0.036, 0.039), Mat3::IDENTITY, |_| coat[2], 0.0);
+    s.hair = Some(0.30);
+    for (a, b) in [(-0.026f32, 0.004f32), (-0.009, 0.014), (0.009, 0.014), (0.026, 0.004)] { s.ball(foot + d * 0.026 + side * a + up * b, Vec3::splat(0.0155), Mat3::IDENTITY, |_| coat[2], 0.0); }
+}
+
+/// Leaves and needles on their way down: many in autumn, blossoms in spring, nothing in winter.
+fn leaves(s: &mut Shapes, t: f32, night: bool, w: &Weather) {
     let mut r = Rng::new(31);
-    for _ in 0..6 {
+    let n = if w.cover > 0.5 { 0 } else { 6 + (26.0 * w.gold + 30.0 * w.petals) as usize };
+    for _ in 0..n {
         let (a, b, c, v, h) = (r.unit(), r.unit(), r.unit(), r.range(0.8, 1.3), r.unit());
         let k = (t * 0.052 * v + a).fract();
         let p = vec3(-3.0 + 6.6 * b + k * 1.4 + 0.22 * (t * 0.9 * v + a * 9.0).sin(), 3.4 - 3.6 * k, -2.2 - 3.0 * c);
         let (x, y) = (t * 1.7 * v + a * 20.0, t * 1.1 * v + b * 20.0);
         let m = Mat3::from_rotation_y(y) * Mat3::from_rotation_x(x);
-        let col = mix([0.80, 0.72, 0.22], [0.86, 0.50, 0.18], h);
+        let col = mix(mix([0.80, 0.72, 0.22], [0.86, 0.50, 0.18], h), [0.98, 0.80 + 0.12 * h, 0.86], if w.petals > 0.1 { 1.0 } else { 0.0 });
+        let col = if w.gold > 0.5 && h > 0.6 { [0.76, 0.24, 0.14] } else { col };
+        let size = 1.0 - 0.45 * w.petals.min(1.0);
         let col = if night { mix(col, [0.2, 0.25, 0.35], 0.55) } else { col };
-        s.quad([m * vec3(0.045, 0.0, 0.0), m * vec3(0.0, 0.006, 0.024), m * vec3(-0.045, 0.0, 0.0), m * vec3(0.0, 0.006, -0.024)].map(|q| p + q), col, 0.25);
+        s.quad([m * vec3(0.045, 0.0, 0.0), m * vec3(0.0, 0.006, 0.024), m * vec3(-0.045, 0.0, 0.0), m * vec3(0.0, 0.006, -0.024)].map(|q| p + q * size), col, 0.25);
     }
 }
 

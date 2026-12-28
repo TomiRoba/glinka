@@ -22,6 +22,16 @@ pub const FREE_PATTERNS: usize = 3;
 pub const FINISHES: usize = 7;
 pub const FREE_FINISHES: usize = 2;
 
+/// Red clay, porcelain, black clay, clay with mica.
+pub const CLAYS: usize = 4;
+/// How each looks after the kiln, as light: the wall itself.
+pub const FIRED: [[f32; 3]; CLAYS] = [[0.60, 0.27, 0.125], [0.86, 0.84, 0.80], [0.030, 0.028, 0.032], [0.60, 0.42, 0.20]];
+
+/// The same as a colour on the screen.
+pub fn clay_rgb(k: u8) -> [f32; 3] {
+    FIRED[k as usize % CLAYS].map(f32::sqrt)
+}
+
 /// A colour of the shop, made darker or lighter.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Hue { pub id: u8, pub tint: f32 }
@@ -293,11 +303,17 @@ pub struct Canvas {
     pub dirty: Option<(usize, usize)>,
     /// Width of the vase divided by its height at each row, for round dots.
     round: Vec<f32>,
+    /// Height of the vase in metres.
+    tall: f32,
 }
 
 impl Canvas {
     pub fn new() -> Canvas {
-        Canvas { px: vec![0; SIZE * SIZE * 4], carved: vec![128, 128, 0, 0].repeat(SIZE * SIZE), fresh: true, flat: true, dirty: Some((0, SIZE)), round: vec![1.0; SIZE] }
+        Canvas { px: vec![0; SIZE * SIZE * 4], carved: vec![128, 128, 0, 0].repeat(SIZE * SIZE), fresh: true, flat: true, dirty: Some((0, SIZE)), round: vec![1.0; SIZE], tall: 0.5 }
+    }
+    /// Without any pictures, for a vase which will not change again.
+    pub fn empty() -> Canvas {
+        Canvas { px: Vec::new(), carved: Vec::new(), fresh: false, flat: true, dirty: None, round: Vec::new(), tall: 0.5 }
     }
 
     fn touch(&mut self, a: usize, b: usize) {
@@ -305,6 +321,7 @@ impl Canvas {
     }
 
     pub fn shape(&mut self, v: &crate::vase::Vase) {
+        self.tall = v.height;
         for (y, r) in self.round.iter_mut().enumerate() {
             *r = TAU * v.radius_at(y as f32 / SIZE as f32, 0.0) / v.height;
         }
@@ -407,13 +424,60 @@ impl Canvas {
         self.line(hue.rgb(), size, a, b, 0, SIZE);
     }
 
-    /// Works out the light on carved lines and rows of beads.
-    pub fn carve(&mut self, list: &[Carve]) {
-        if list.is_empty() && self.flat { return }
-        self.flat = list.is_empty();
+    /// Works out the light on carved lines and rows of beads, on a paw and in cracks.
+    pub fn carve(&mut self, v: &crate::vase::Vase) {
+        let list = &v.carve;
+        let plain = list.is_empty() && v.paw.is_none();
+        if plain && v.cracks.is_empty() && self.flat { return }
+        self.flat = plain && v.cracks.is_empty();
         self.fresh = true;
         self.carved.chunks_exact_mut(4).for_each(|q| q.copy_from_slice(&[128, 128, 0, 0]));
-        if list.is_empty() { return }
+        if !plain { self.engrave(list, v.paw); }
+        for c in &v.cracks {
+            // First what is open, so that gold lies over it where they meet.
+            for gold in [false, true] {
+                for i in (0..c.pieces()).filter(|i| c.has(*i) == gold) { self.seam(c.points[i], c.points[i + 1], gold); }
+            }
+        }
+    }
+
+    /// One piece of a crack: a dark gap, or a bead of gold, which is marked by being deep and an edge at once.
+    fn seam(&mut self, a: [f32; 2], b: [f32; 2], gold: bool) {
+        let s = SIZE as f32;
+        let half = if gold { 0.0040 } else { 0.0021 };
+        let row = |v: f32| (v * 0.986 + 0.014) * s;
+        let more = half / self.tall * s + 2.0;
+        for y in (row(a[1].min(b[1])) - more).max(5.0) as usize..((row(a[1].max(b[1])) + more).max(0.0) as usize).min(SIZE) {
+            let wide = self.round[y] * self.tall;
+            let v = (y as f32 / s - 0.014) / 0.986 * self.tall;
+            let (p, q) = ([a[0] * wide, a[1] * self.tall], [b[0] * wide, b[1] * self.tall]);
+            let reach = half / wide * s + 2.0;
+            for x in (a[0].min(b[0]) * s - reach) as i32..=(a[0].max(b[0]) * s + reach) as i32 {
+                let u = x as f32 / s * wide;
+                let d = seg(u, v, p, q);
+                // Neither the gap nor the gold is equally wide everywhere.
+                let h = half * (0.90 + 0.2 * (v * 190.0).sin() * (v * 83.0 + 1.0).cos());
+                // Soft at the edge, as one point of the picture is almost as wide as a crack.
+                let cover = ((h - d) / (wide / s) + 0.5).clamp(0.0, 1.0);
+                if cover <= 0.0 { continue }
+                let on = (cover * 255.0) as u8;
+                let i = (y * SIZE + x.rem_euclid(SIZE as i32) as usize) * 4;
+                if gold {
+                    // Which way the bead falls off.
+                    let e = 0.0008;
+                    let (gx, gy) = (seg(u + e, v, p, q) - seg(u - e, v, p, q), seg(u, v + e, p, q) - seg(u, v - e, p, q));
+                    let k = (d / h).min(1.0) / (2.0 * e) * 0.50;
+                    let n = |g: f32| (128.0 + (g * k).clamp(-1.0, 1.0) * 127.0) as u8;
+                    if on >= self.carved[i + 3] { let deep = on.max(self.carved[i + 2]); self.carved[i..i + 4].copy_from_slice(&[n(gx), n(gy), deep, on]); }
+                } else {
+                    self.carved[i + 2] = self.carved[i + 2].max(on);
+                    if cover > 0.5 { (self.carved[i], self.carved[i + 1], self.carved[i + 3]) = (128, 128, 0); }
+                }
+            }
+        }
+    }
+
+    fn engrave(&mut self, list: &[Carve], paw: Option<[f32; 2]>) {
         let s = SIZE as f32;
         let mut h = vec![0.0f32; SIZE * SIZE];
         for c in list {
@@ -430,6 +494,23 @@ impl Canvas {
                 }
             }
         }
+        let mut soles = Vec::new();
+        if let Some([u, v]) = paw {
+            let size = crate::kiln::PAW;
+            let mid = (v * 0.986 + 0.014) * s;
+            let more = size * 1.2 / self.tall * s;
+            for y in (mid - more).max(5.0) as usize..((mid + more) as usize).min(SIZE) {
+                let wide = self.round[y] * self.tall;
+                let reach = (size * 1.2 / wide * s) as i32;
+                for x in -reach..=reach {
+                    let d = crate::kiln::paw(x as f32 / s * wide / size, (y as f32 - mid) / s * self.tall / size);
+                    let i = y * SIZE + ((u * s) as i32 + x).rem_euclid(SIZE as i32) as usize;
+                    // It presses flat whatever was carved there.
+                    h[i] = h[i] * (1.0 - d) - 0.0085 * d;
+                    soles.push((i, d));
+                }
+            }
+        }
         for y in 1..SIZE - 1 {
             let (dx, dy) = (self.round[y] / s * 0.5, 0.5 / s);
             for x in 0..SIZE {
@@ -439,9 +520,11 @@ impl Canvas {
                 let slope = |a: f32, b: f32, w: f32| (128.0 + ((a - b) / (w * 4.0 * 0.45) * 0.75).clamp(-1.0, 1.0) * 127.0) as u8;
                 let near = (at(x + SIZE - 5, y) + at(x + 5, y) + at(x, y.saturating_sub(5)) + at(x, (y + 5).min(SIZE - 1))) * 0.25;
                 let deep = ((near - at(x, y)) / 0.0035).clamp(-1.0, 1.0);
-                self.carved[(y * SIZE + x) * 4..][..4].copy_from_slice(&[slope(l, r, dx), slope(d, u, dy), (deep.max(0.0) * 255.0) as u8, ((-deep).max(0.0) * 255.0) as u8]);
+                self.carved[(y * SIZE + x) * 4..][..4].copy_from_slice(&[slope(l, r, dx), slope(d, u, dy), (deep.max(0.0) * 205.0) as u8, ((-deep).max(0.0) * 255.0) as u8]);
             }
         }
+        // Less light comes to the bottom of it.
+        for (i, d) in soles { let b = &mut self.carved[i * 4 + 2]; *b = (*b).max((d * 170.0) as u8); }
     }
 
     fn line(&mut self, rgb: [f32; 3], size: f32, a: [f32; 2], b: [f32; 2], y0: usize, y1: usize) {

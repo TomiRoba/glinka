@@ -41,6 +41,12 @@ pub struct Vase {
     /// Bands of relief.
     pub carve: Vec<Carve>,
     pub coat: Coat,
+    /// Red, porcelain, black, with mica.
+    pub clay: u8,
+    /// Where it burst in the kiln.
+    pub cracks: Vec<crate::kiln::Crack>,
+    /// Where a cat touched it: around and up.
+    pub paw: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -111,7 +117,7 @@ impl Vase {
             let v = i as f32 / (RINGS - 1) as f32;
             *r = 0.128 + 0.012 * (v * PI).sin() - 0.012 * v;
         }
-        Vase { r, height: 0.32, sides: 0, facet: 0.0, twist: 0.0, parts: [0; 4], band_at: 0.6, handle_size: 0.5, dents: Vec::new(), carve: Vec::new(), coat: Coat::default() }
+        Vase { r, height: 0.32, sides: 0, facet: 0.0, twist: 0.0, parts: [0; 4], band_at: 0.6, handle_size: 0.5, dents: Vec::new(), carve: Vec::new(), coat: Coat::default(), clay: 0, cracks: Vec::new(), paw: None }
     }
 
     /// Something a customer could want. Uses only parts which are owned.
@@ -433,6 +439,8 @@ impl Vase {
         e += self.parts.iter().filter(|p| **p > 0).count() as f32 * 0.22;
         if !self.dents.is_empty() { e += 0.15; }
         e += (self.carve.len() as f32 * 0.25).min(0.9);
+        // Gold in the cracks makes it dearer than it was, and other clay has its price.
+        e += if self.cracks.is_empty() { 0.0 } else { 0.55 } + if self.paw.is_some() { 0.15 } else { 0.0 } + [0.0, 0.15, 0.2, 0.3][self.clay as usize % 4];
         e + self.coat.effort()
     }
 }
