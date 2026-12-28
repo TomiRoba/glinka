@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The Russian name is in values-ru. The title screen uses the letters of core/src/icons.rs. -->
+    <string name="app_name">Glinka</string>
+    <!-- A file of the latest release, written by build_apk.py. -->
+    <string name="update_url" translatable="false">https://github.com/TomiRoba/glinka/releases/latest/download/update.json</string>
+    <!-- Only turned on by the update-url option of build_apk.py. -->
+    <bool name="insecure_updates">false</bool>
+    <color name="icon_back">#FFF2D49E</color>
+    <color name="icon_back_dark">#FF1F3330</color>
+    <!-- Shown until the first picture, `start` of the themes in core/src/ui.rs. -->
+    <color name="start">#FFEAD9BF</color>
+    <color name="start_night">#FF1C2826</color>
+    <style name="Base" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/start</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+    <style name="Game" parent="Base" />
+    <style name="GameNight" parent="Base">
+        <item name="android:windowBackground">@color/start_night</item>
+    </style>
+</resources>

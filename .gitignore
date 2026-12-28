@@ -1,0 +1,11 @@
+/target
+/build
+/.cargo
+*.apk
+*.exe
+*.keystore
+*.jks
+*.properties
+__pycache__/
+.idea/
+.vscode/

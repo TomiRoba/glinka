@@ -1,0 +1,17 @@
+[package]
+name = "glinka-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform independent game: clay, kiln, orders, renderer, interface, sound"
+
+[dependencies]
+glam = "0.29"
+glow = "0.16"
+fontdue = "0.9"
+image-webp = "0.2"
+
+[lints.clippy]
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+type_complexity = "allow"

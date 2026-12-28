@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["core", "desktop", "android/native", "tools/bake"]
+default-members = ["core", "desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Fast to compile and fast to run, for trying things out.
+[profile.try]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false

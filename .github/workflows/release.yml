@@ -1,0 +1,45 @@
+name: Release
+
+# Push a tag like v0.1.0. The version in Cargo.toml has to be the same.
+# Needs the secrets KEYSTORE (the key file in base64) and KEYSTORE_PASSWORD.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release -p glinka
+      - run: mv target/release/glinka.exe glinka-windows.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: glinka-windows.exe }
+
+  release:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: windows, path: build }
+      - run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Prepare the key
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          mkdir -p ~/.android && umask 077
+          echo "$KEYSTORE" | base64 -d > ~/.android/glinka.jks
+          printf 'storeFile=glinka.jks\nkeyAlias=glinka\nstorePassword=%s\n' "$PASSWORD" > ~/.android/glinka.properties
+      - run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null
+      - run: python3 tools/build_apk.py --release --describe build/glinka-windows.exe
+      - run: gh release create "$GITHUB_REF_NAME" --generate-notes build/Glinka-*.apk build/glinka-windows.exe build/update.json
+        env:
+          GH_TOKEN: ${{ github.token }}
