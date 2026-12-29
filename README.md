@@ -1,9 +1,48 @@
-<p align="center"><img src="docs/icon.webp" width="120" alt=""></p>
-<h1 align="center">Glinka · Глинка</h1>
-<p align="center">A quiet game about clay, for Android and Windows. Free, open source, no ads, works offline.</p>
-<p align="center"><img src="docs/screens.webp" alt="Main screen, an order, the potter's wheel, baking, painting and the auction"></p>
+<div align="center">
+
+<img src="docs/logo.png" alt="Glinka · Глинка" width="128" />
+
+# Glinka · Глинка
+
+**A quiet game about clay, for Android and Windows.**<br>
+Spin it, shape it, bake it, paint it,<br>
+then hand it to a customer or take it to auction.
+
+<a href="https://github.com/TomiRoba/glinka/releases/latest"><img alt="Get Glinka for Android" height="56" src="docs/buttons/android.svg"></a>
+<a href="https://github.com/TomiRoba/glinka/releases/latest/download/glinka-windows.exe"><img alt="Download Glinka for Windows" height="56" src="docs/buttons/windows.svg"></a>
+<a href="https://t.me/TomiRoba"><img alt="Write on Telegram" height="56" src="docs/buttons/telegram.svg"></a>
+
+[![release](https://img.shields.io/github/v/release/TomiRoba/glinka?style=flat&labelColor=1c1c1f&color=e8a06a&label=release&logo=github&logoColor=e8a06a)](https://github.com/TomiRoba/glinka/releases/latest)
+[![downloads](https://img.shields.io/github/downloads/TomiRoba/glinka/total?style=flat&labelColor=1c1c1f&color=e8a06a&label=downloads&logo=icloud&logoColor=e8a06a)](https://github.com/TomiRoba/glinka/releases)
+[![platform](https://img.shields.io/badge/platform-Android%20|%20Windows-e8a06a?style=flat&labelColor=1c1c1f)](https://github.com/TomiRoba/glinka/releases/latest)
+[![Rust](https://img.shields.io/badge/language-Rust-e8a06a?style=flat&labelColor=1c1c1f&logo=rust&logoColor=e8a06a)](https://github.com/TomiRoba/glinka)
+[![license](https://img.shields.io/github/license/TomiRoba/glinka?style=flat&labelColor=1c1c1f&color=e8a06a&label=license)](LICENSE)
+
+---
+
+![The wheel in the forest, shaping, painting, a finished order and the auction hall](docs/cards.webp)
+
+</div>
 
 You are a sculptor. Your wheel stands in the middle of a spruce forest, or in a workshop with whitewashed walls if you prefer. Customers come with little stories and a vase in mind. Spin the clay, give it its form, bake it, and then colour it, layer by layer, with patterns and tattoos. Buy new ones with what you earn. No orders? Make whatever you like and take it to the auction hall, where other people come in and bid every time.
+
+## ✨ Features
+
+- 🏺 **Any shape**: 16 ready forms or your own profile, twist, dents by hand, carving and handles.
+- 🎨 **28 colours**, 18 patterns, 24 tattoos, 7 glazes and a brush.
+- 🌲 **A living forest**: huge trees in the wind, birds, butterflies, fireflies and a cat.
+- 🍂 **Seasons and weather**, with their own sounds and orders.
+- 🔥 **A kiln** that sometimes cracks a vase. Mended with gold, it is worth more than before.
+- 🔨 **An auction hall** where other people bid every time.
+- 📅 A vase of the day, the same for everybody.
+- 🌗 A light theme by day and a dark one by night, with an icon for each.
+- 🎵 Music and sounds made while you play.
+- 🌍 10 languages.
+- ✋ No ads, works offline.
+- 📖 Free and open source.
+
+<details>
+<summary><b>Every feature in detail</b></summary>
 
 * Any shape: 16 ready forms or your own profile, up to 12 sides, twist, dents by hand, 16 carvings, handles, feet and rims
 * 28 colours in every tone, for the whole vase or only a part of it, 18 patterns, 24 tattoos, 7 glazes, and a brush
@@ -19,15 +58,18 @@ You are a sculptor. Your wheel stands in the middle of a spruce forest, or in a 
 * Ambient music and all sounds are synthesised while you play
 * Updates itself from the releases of this repository, checked by SHA-256
 
-**[Download](https://github.com/TomiRoba/glinka/releases/latest)**
+</details>
 
-## По-русски
+<details>
+<summary><b>По-русски</b></summary>
 
 Ты скульптор, и твой гончарный круг стоит в самой чаще елового леса. Любишь стены — в настройках есть мастерская. Заказчики приносят истории и просят вазы: раскрути глину, дай ей форму, испеки, а потом раскрась по слоям, добавь узоры и татуировки. На заработанное покупай новые. Нет заказов — лепи что хочется и неси в зал аукциона: каждый раз туда приходят и торгуются другие люди. Любимые вазы можно не продавать, а расставить вокруг круга. Треснувшую в печи — залить золотом. За окном меняются времена года, кот иногда оставляет след на сырой глине, а раз в день у всех игроков одна и та же ваза.
 
-## How it is made
+</details>
 
-Rust and OpenGL ES 2.0, without an engine. The whole Android package is about 8 MB.
+## 🛠️ How it is made
+
+Rust and OpenGL ES 2.0, without an engine. The whole Android package is about 12 MB.
 
 | | |
 |---|---|
@@ -48,6 +90,6 @@ python tools/build_apk.py              # Android package with a debug key; needs
 
 Releases are signed on the computer which has the key: `python tools/build_apk.py --release --describe build/glinka-windows.exe`, then `gh release create`. [release.yml](.github/workflows/release.yml) does the same on GitHub when the key is stored there.
 
-## Licence
+## 📜 License
 
 The code is [MIT](LICENSE). The fonts (Nunito, Jua, M PLUS Rounded 1c, Noto Sans SC, reduced to the needed letters) are under the SIL Open Font License, see `core/assets/fonts`.
