@@ -104,13 +104,14 @@ varying vec3 vP; varying vec4 vN; varying vec2 vU;
 uniform sampler2D uPaint; uniform sampler2D uRough; uniform sampler2D uCut; uniform float uCarve; uniform samplerCube uSoft; uniform samplerCube uEnv;
 uniform vec3 uEye; uniform vec3 uClay; uniform vec4 uFlat; uniform vec3 uSun; uniform vec3 uSunDir; uniform vec3 uFill;
 uniform vec4 uFinish; /* gloss, metal, crackle, speckle */
-uniform float uPearl; uniform float uWet; uniform float uPrint; uniform vec2 uGrain; uniform vec3 uGlow; uniform vec4 uKiln; uniform float uGhost; uniform float uMica;
+uniform float uPearl; uniform float uWet; uniform float uPrint; uniform vec2 uGrain; uniform vec3 uGlow; uniform vec4 uKiln; uniform float uGhost; uniform float uMica; uniform vec2 uFront;
 void main() {
   vec4 g = texture2D(uRough, vU * uGrain);
   vec4 h = texture2D(uRough, vU * uGrain * vec2(2.7, 0.31));
   vec4 p = texture2D(uPaint, vU);
   p = mix(p, vec4(uFlat.rgb, 1.0), uFlat.a);
-  float glaze = p.a * (1.0 - uPrint);
+  /* Colour climbs up with an uneven soft edge. */
+  float glaze = p.a * (1.0 - uPrint) * smoothstep(0.0, 1.0, (uFront.x - vP.y) * uFront.y + (g.a - 0.5) * 0.6);
   vec3 c = mix(uClay * (0.86 + 0.28 * g.a), p.rgb * p.rgb, glaze);
   c = mix(c, c * 0.45, glaze * uFinish.z * smoothstep(0.35, 0.75, g.b));
   c = mix(c, c * 0.35, glaze * uFinish.w * smoothstep(0.72, 0.80, h.a));
@@ -312,11 +313,15 @@ pub struct Look {
     pub kiln: f32,
     /// Finger marks, 1 on the wheel.
     pub print: f32,
+    /// How deep the carvings are, 1 is all of it.
+    pub cut: f32,
+    /// How high the colours have climbed, 1 is up to the rim.
+    pub glaze: f32,
 }
 
 impl Look {
-    pub const RAW: Look = Look { fired: 0.0, toast: 0.0, heat: 0.0, kiln: 0.0, print: 1.0 };
-    pub const DONE: Look = Look { fired: 2.0, toast: 1.0, heat: 0.0, kiln: 0.0, print: 0.0 };
+    pub const RAW: Look = Look { fired: 0.0, toast: 0.0, heat: 0.0, kiln: 0.0, print: 1.0, cut: 1.0, glaze: 1.0 };
+    pub const DONE: Look = Look { fired: 2.0, toast: 1.0, heat: 0.0, kiln: 0.0, print: 0.0, cut: 1.0, glaze: 1.0 };
 
     /// Colour of the wall for each kind of clay.
     pub fn clay(&self, kind: u8) -> Vec3 {
@@ -1289,7 +1294,9 @@ impl Scene {
         bind(gl, 4, m.cut);
         bind_cube(gl, 2, Some(t.soft));
         bind_cube(gl, 3, Some(t.vase));
-        p.f(gl, "uCarve", 1.0);
+        p.f(gl, "uCarve", look.cut);
+        let tall = v.foot() + v.height + 0.05;
+        p.v2(gl, "uFront", if look.glaze < 1.0 { [at.w_axis.y - 0.06 + (tall + 0.22) * look.glaze, 9.0] } else { [50.0, 1.0] });
         p.m(gl, "uVP", &view.matrix());
         p.m(gl, "uM", &at);
         p.v4(gl, "uSquash", [squash[0], squash[1], 0.0, 0.0]);

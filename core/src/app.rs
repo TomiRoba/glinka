@@ -47,6 +47,16 @@ const FINISH: [&str; 7] = ["matte", "satin", "gloss", "crackle", "speckle", "pea
 const PART: [&str; 4] = ["handles", "relief", "foot", "rim"];
 
 /// What the lessons show, in the order of the bits in the save.
+/// How wide the edge of the screen is from which one can swipe back, and how far the finger must go.
+const EDGE: f32 = 22.0;
+/// The beginning by its own clock (see `throw`), each from when to when: the form, what is added to it, the fire, the colours, the patterns.
+const FORMED: [f32; 2] = [0.35, 2.75];
+const ADDED: [f32; 2] = [2.25, 3.55];
+const FIRED: [f32; 2] = [3.10, 3.90];
+const GLAZED: [f32; 2] = [3.45, 4.55];
+const DRAWN: [f32; 2] = [4.10, 5.30];
+const BACK: f32 = 64.0;
+
 const LESSONS: [&str; 10] = ["l_wheel", "l_wish", "l_form", "l_kiln", "l_color", "l_zone", "l_pattern", "l_spin", "l_give", "l_shop"];
 
 /// What an iris opens to: another theme, another place to work, or the hall.
@@ -114,6 +124,15 @@ pub struct App {
     asking: bool,
     /// The kiln will break this one.
     burst: bool,
+    /// The marks beside the vase which can be pulled: where they are, and which end they belong to.
+    marks: Vec<([f32; 2], u8)>,
+    /// What the lump of the beginning becomes.
+    made: Option<(Vase, Look)>,
+    /// When its curtain opens, and whether somebody does not want to wait for that.
+    opens: f32,
+    rush: bool,
+    /// To which side a sheet was swiped away.
+    aside: f32,
     /// The place on the shelf which was tapped.
     chosen: Option<usize>,
     /// What is begun when the vase in work is given up for it.
@@ -230,7 +249,7 @@ impl App {
             stored: save.text(), save, ui, lang, gfx: None, size: (1, 1), rng, screen: Screen::Intro, sheet: Sheet::None, last_sheet: Sheet::None, since: 0.0,
             shown: Vase::lump(), look: Look::DONE, remesh: true, repaint: true, recut: true, cut_wait: 0.0, rewish: true, trying: None, tried: None, angle: 0.4, spin: 0.35,
             lift: Spring { x: 0.0, v: 0.0 }, squash: Spring { x: 0.0, v: 0.0 }, camera: [Spring { x: 0.0, v: 0.0 }; 7], tool: Tool::Wheel, hold: Hold::None, undo: Vec::new(),
-            size_of: 0.4, pull_out: true, part: 0, layer_of_color: 0, band: None, form_tab: 0, now, daily: Order::daily(day), peek: false, weather: Weather::default(), forced: None, told: ([-1.0; 3], 0.0), cat_due: None, visit: None, asking: false, burst: false, chosen: None, leaving: None, hue: Hue::new(2), brush: 0.3, repeat: 1, soft: 1.0, kiln: 0.0, turns: 0.1, hurry: 1.0, cat: None, guests: [0; PEOPLE], gone: false, last: Vec::new(), draw_lots: seed ^ 0x6E57, order_at: 0, auction: None, score: None, sold: None, shop: 0,
+            size_of: 0.4, pull_out: true, part: 0, layer_of_color: 0, band: None, form_tab: 0, now, daily: Order::daily(day), peek: false, weather: Weather::default(), forced: None, told: ([-1.0; 3], 0.0), cat_due: None, visit: None, asking: false, burst: false, chosen: None, marks: Vec::new(), made: None, opens: 4.7, rush: false, aside: 0.0, leaving: None, hue: Hue::new(2), brush: 0.3, repeat: 1, soft: 1.0, kiln: 0.0, turns: 0.1, hurry: 1.0, cat: None, guests: [0; PEOPLE], gone: false, last: Vec::new(), draw_lots: seed ^ 0x6E57, order_at: 0, auction: None, score: None, sold: None, shop: 0,
             coins, reveal: None, flip: None, open: None, check: None, update: Update::None, store: 0.0, window: 0.0, longest: 0.0, warm: false, frames: 0, drawn: 0, scale: 1.0, paused: false, lesson_time: 0.0, full: false, cheered: false, bubble: None, worked: 0.0,
         };
         a.weather = nature::weather(a.save.today, now as u64);
@@ -363,6 +382,8 @@ impl App {
         self.ui.cue(if s == Sheet::None { Cue::Close } else { Cue::Open });
         self.sheet = s;
         if s != Sheet::Leave { self.leaving = None; }
+        // One which was swiped away comes again from below.
+        if s != Sheet::None && self.aside != 0.0 { self.aside = 0.0; self.ui.set(id("sheet"), 0.0); self.ui.set(id("aside"), 0.0); }
         self.trying = None;
         self.lesson_time = 0.0;
     }
@@ -377,17 +398,63 @@ impl App {
     }
 
     fn show_home(&mut self) {
-        if let Some(w) = &self.save.work {
-            let look = if matches!(w.stage, Stage::Paint | Stage::Mend) { Look::DONE } else { Look::RAW };
-            self.show(w.vase.clone(), look);
-        } else {
-            // Something pretty made from what is owned.
-            let mut r = Rng::new(self.save.done as u64 * 31 + self.save.sold as u64 * 7 + 39);
-            let mut v = Vase::random(&mut r, &self.save.parts, &self.save.carves, 3);
-            v.coat = crate::paint::Coat::random(&mut r, &self.save.pigments, &self.save.patterns, &self.save.finishes, &self.save.tattoos, 3);
-            self.show(v, Look::DONE);
-        }
+        let (v, look) = self.at_home();
+        self.show(v, look);
         self.spin = 0.35;
+    }
+
+    /// The vase of the home screen: the one in work, unless that is still a lump.
+    fn at_home(&self) -> (Vase, Look) {
+        match &self.save.work {
+            Some(w) if matches!(w.stage, Stage::Paint | Stage::Mend) => (w.vase.clone(), Look::DONE),
+            Some(w) if w.vase.r != Vase::lump().r => (w.vase.clone(), Look::RAW),
+            _ => (self.pretty(), Look::DONE),
+        }
+    }
+
+    /// Something nice made from what is owned.
+    fn pretty(&self) -> Vase {
+        let mut r = Rng::new(self.save.done as u64 * 31 + self.save.sold as u64 * 7 + 39);
+        let mut v = Vase::random(&mut r, &self.save.parts, &self.save.carves, 3);
+        v.coat = crate::paint::Coat::random(&mut r, &self.save.pigments, &self.save.patterns, &self.save.finishes, &self.save.tattoos, 3);
+        v
+    }
+
+    /// The beginning tells what this is about: a lump of clay on the wheel becomes a vase, and then the room opens around it.
+    fn throw(&mut self) {
+        let Some((made, end)) = &self.made else {
+            // For one picture, which nobody sees yet, all of it is there, so that its carvings are worked out only once.
+            let (v, end) = self.at_home();
+            self.show(v.clone(), Look::RAW);
+            self.squash.x = 0.0;
+            self.opens = if end == Look::RAW { 3.4 } else { 4.7 };
+            self.made = Some((v, end));
+            return;
+        };
+        let dt = self.ui.dt;
+        if self.ui.p.pressed && self.since > 0.3 { self.rush = true; }
+        // Its own clock runs faster than the real one, and much faster for those who do not want to wait.
+        let pace = if self.since >= self.opens { 1.25 } else if self.rush { 4.5 } else { 1.55 };
+        self.since += dt * (pace - 1.0);
+        // A vase to which nothing is added goes straight into the fire.
+        if made.parts == [0; 4] && made.carve.is_empty() && self.since > FORMED[1] - 0.12 && self.since < FIRED[0] { self.since = FIRED[0]; }
+        let t = self.since;
+        let part = |[a, b]: [f32; 2]| ((t - a) / (b - a)).clamp(0.0, 1.0);
+        let soft = |k: f32| k * k * (3.0 - 2.0 * k);
+        let raw = *end == Look::RAW;
+        let added = part(ADDED);
+        let mut v = made.thrown(part(FORMED), added);
+        if !raw { v.coat = made.coat.grown(part(DRAWN)); }
+        self.repaint |= v.coat != self.shown.coat;
+        self.remesh |= added < 1.0 || self.shown.born != v.born;
+        self.shown = v;
+        let k = soft(part(FIRED));
+        // One which is not baked yet stays raw.
+        self.look = if raw { Look::RAW } else { Look { fired: 2.0 * k, toast: k, heat: 0.38 * (k * PI).sin(), kiln: 0.0, print: 1.0 - k, cut: 1.0, glaze: part(GLAZED) } };
+        self.look.cut = soft(added);
+        // The wheel slows down by itself while the work gets finer.
+        self.spin = 0.35 + 7.0 * (1.0 - soft(((t - 0.8) / 3.2).clamp(0.0, 1.0)));
+        if t > 0.5 && t < FORMED[1] - 0.3 { self.ui.cue(Cue::Squish(0.30 + 0.25 * (t * 2.6).sin().abs())); }
     }
 
     fn show_order(&mut self) {
@@ -655,7 +722,7 @@ impl App {
                 self.ui.cue(Cue::Applause);
             }
         }
-        if self.screen == Screen::Intro && self.since > 2.9 { self.leave_intro(); }
+        if self.screen == Screen::Intro { self.throw(); if self.since > self.opens + 1.0 { self.leave_intro(); } }
         if let Some((_, t)) = &mut self.reveal {
             *t += dt;
             if *t > 0.85 {
@@ -693,6 +760,10 @@ impl App {
         let next = if self.save.met { Screen::Home } else { Screen::Story(0) };
         self.screen = next;
         self.since = 0.0;
+        if let Some((v, look)) = self.made.take() {
+            self.look = look;
+            if self.shown != v { self.shown = v; (self.remesh, self.repaint) = (true, true); }
+        }
     }
 
     /// When the clock begins, when it rings, and when the vase is back.
@@ -929,6 +1000,9 @@ impl App {
     fn work_touch(&mut self) {
         let me = id("vase");
         let area = rect(0.0, 0.0, self.ui.w, self.ui.h);
+        // The clay does not feel a finger which may be on its way back, unless it holds a mark.
+        let grip = self.grip();
+        if self.ui.p.pressed && grip.is_none() && self.at_edge() { self.ui.grab(id("edge"), area); }
         let mine = self.ui.grab(me, area);
         if !mine { self.hold = Hold::None; return }
         let view = self.view();
@@ -944,7 +1018,18 @@ impl App {
         let old = flat(&self.ui, [p.at[0] - p.delta[0], p.at[1] - p.delta[1]]);
         let v = (now.y - at.y - self.shown.foot()) / self.shown.height;
         let shaping = self.stage() == Some(Stage::Shape);
-        if p.pressed && self.stage() == Some(Stage::Mend) {
+        // The marks beside the vase lead what they stand for, wherever the finger is.
+        let marked = grip.filter(|_| p.pressed).and_then(|(i, end)| match (self.tool, self.shown.coat.layers.get(i)) {
+            (Tool::Carve, _) => self.shown.carve.get(i).map(|c| Hold::Cut(i, c.at - v)),
+            (Tool::Color, Some(Layer::Zone { from, to, .. })) => Some(Hold::Zone(i, end, if end == 0 { from } else { to } - v)),
+            (Tool::Pattern, Some(Layer::Band { at, .. })) => Some(Hold::Band(i, at - v)),
+            _ => None,
+        });
+        if let Some(h) = marked {
+            self.remember();
+            self.ui.cue(Cue::Tap);
+            self.hold = h;
+        } else if p.pressed && self.stage() == Some(Stage::Mend) {
             // Near a crack the finger pours, elsewhere it turns the vase.
             let mut near = self.shown.clone();
             self.hold = if hit.is_some_and(|(v, a)| kiln::pour(&mut near, [a / TAU, v], 0.070) > 0) { Hold::Gold } else { Hold::Turn };
@@ -982,7 +1067,8 @@ impl App {
                 Tool::Color if hit.is_some() && self.layer_of_color == 1 => {
                     let v = hit.unwrap().0;
                     // Edges are easier to catch than the field between them.
-                    let found = self.shown.coat.layers.iter().enumerate().rev().find_map(|(i, l)| match l {
+                    let near = self.shown.coat.layers.iter().enumerate();
+                    let found = near.clone().filter(|l| Some(l.0) == self.band).chain(near.rev()).find_map(|(i, l)| match l {
                         Layer::Zone { to, .. } if (to - v).abs() < 0.05 => Some((i, 1, to - v)),
                         Layer::Zone { from, .. } if (from - v).abs() < 0.05 => Some((i, 0, from - v)),
                         Layer::Zone { from, to, .. } if (*from..*to).contains(&v) => Some((i, 2, from - v)),
@@ -1099,6 +1185,7 @@ impl App {
             Screen::Auction => self.sale(g),
             Screen::Result => self.result(g),
         }
+        self.edge();
         self.sheets(g);
         self.teach(g);
         if self.screen == Screen::Intro || (self.since < 0.6 && matches!(self.screen, Screen::Home | Screen::Story(0))) { self.curtain(); }
@@ -1108,6 +1195,41 @@ impl App {
             // One frame is needed to begin the old picture.
             self.ui.iris(at, far * k, [1.0, 1.0, 1.0, 1.0], g.snap.as_ref().map(|s| s.t));
         }
+    }
+
+    /// Whether a swipe from the edge leads anywhere from here.
+    fn leads_back(&self) -> bool {
+        self.sheet == Sheet::None && self.reveal.is_none() && (self.screen == Screen::Orders || self.screen == Screen::Work && self.stage() != Some(Stage::Bake))
+    }
+    /// Whether the finger came down at the edge of the screen, where the way back begins.
+    fn at_edge(&self) -> bool {
+        let x = self.ui.p.start[0];
+        x < EDGE || x > self.ui.w - EDGE
+    }
+
+    /// A swipe from the left or right edge goes back, as everywhere on a phone.
+    fn edge(&mut self) {
+        let me = id("edge");
+        if !self.leads_back() { return }
+        if self.ui.p.owner != me && self.at_edge() && self.ui.aside() { self.ui.p.owner = me; }
+        let (p, w) = (self.ui.p, self.ui.w);
+        let left = p.start[0] < w * 0.5;
+        let held = p.owner == me && p.at[0] > -999.0;
+        let way = if held { ((p.at[0] - p.start[0]) * if left { 1.0 } else { -1.0 }).max(0.0) } else { 0.0 };
+        if held && p.released && way > BACK { self.back(); }
+        let k = self.ui.spring(id("edgeway"), if held && !p.released { (way / BACK).min(1.2) } else { 0.0 }, SNAPPY).max(0.0);
+        if held { self.ui.set(id("edgey"), p.at[1]); self.ui.set(id("edgeside"), if left { 0.0 } else { 1.0 }); }
+        if k < 0.02 { return }
+        // It fills with colour once letting go would lead back.
+        let t = self.ui.theme;
+        let on = self.ui.spring(id("edgeon"), if way > BACK { 1.0 } else { 0.0 }, SNAPPY).clamp(0.0, 1.0);
+        let x = -26.0 + 62.0 * k.min(1.2);
+        let m = [if self.ui.spring_at(id("edgeside")) < 0.5 { x } else { w - x }, self.ui.spring_at(id("edgey"))];
+        let d = 46.0 + 6.0 * on;
+        let q = rect(m[0] - d * 0.5, m[1] - d * 0.5, d, d);
+        self.ui.shadow(q, d * 0.5, 14.0, 0.3);
+        self.ui.slab(q, d * 0.5, mix(t.panel, t.main, on));
+        self.ui.icon(Icon::Back, m, 24.0, mix(t.ink, t.on_main, on));
     }
 
     /// Width for panels and their left edge.
@@ -1120,32 +1242,28 @@ impl App {
     fn curtain(&mut self) {
         let places = self.letters();
         let first = if self.cyrillic() { 6 } else { 0 };
+        let opens = self.opens;
         let u = &mut self.ui;
-        let t = if self.screen == Screen::Intro { self.since } else { 2.9 + self.since };
-        if self.screen == Screen::Intro {
-            if t - u.dt <= 0.0 { u.cue(Cue::Hello); }
-            if u.p.pressed && t > 0.3 && t < 2.1 { self.since = 2.1; }
-        }
+        // The rest of it goes on while the first screen comes.
+        let t = if self.screen == Screen::Intro { self.since } else { opens + 1.0 + self.since };
+        if self.screen == Screen::Intro && t - u.dt <= 0.0 { u.cue(Cue::Hello); }
         let th = u.theme;
         let (w, h) = (u.w, u.h);
-        let m = [w * 0.5, h * 0.45];
-        let open = ((t - 2.1) / 1.0).clamp(0.0, 1.0);
-        let far = (w * w + h * h).sqrt() * 0.6;
-        if open < 1.0 { u.iris(m, open * open * far - 2.0, th.start, None); }
-        // The letters move to where the home screen keeps them.
-        let k = ease((t - 2.1) / 0.8);
-        let (size, top) = App::title(w, u.safe[1]);
-        let y = m[1] + (top - m[1]) * k;
-        let line = m[1] + size * 0.44;
-        let wide = size * 3.3 * ease((t - 0.1) / 0.7) * (1.0 - ease((t - 1.75) / 0.35));
-        if wide > 1.0 { u.flat(rect(m[0] - wide * 0.5, line, wide, 2.0), 1.0, th.main); }
-        if t < 2.0 { u.clip(rect(0.0, 0.0, w, line)); }
+        let open = ((t - opens) / 1.0).clamp(0.0, 1.0);
+        let far = (w * w + h * h).sqrt() * 0.62;
+        if open < 1.0 { u.iris([w * 0.5, h * 0.42], open * open * far - 2.0, th.start, None); }
+        // The name stands where the home screen keeps it.
+        let (size, y) = App::title(w, u.safe[1]);
+        let line = y + size * 0.44;
+        let wide = size * 3.3 * ease((t - 0.35) / 0.7) * (1.0 - ease((t - opens + 0.35) / 0.35));
+        if wide > 1.0 { u.flat(rect(w * 0.5 - wide * 0.5, line, wide, 2.0), 1.0, th.main); }
+        if t < opens { u.clip(rect(0.0, 0.0, w, line)); }
         for (i, place) in places.into_iter().enumerate() {
-            let up = ease((t - 0.45 - 0.07 * i as f32) / 0.7);
-            let at = [m[0] + place * size, y + size * 0.95 * (1.0 - up)];
-            App::name(u, i + first, at, size, ease((t - 2.72) / 0.3));
+            let up = ease((t - 0.70 - 0.10 * i as f32) / 0.7);
+            let at = [w * 0.5 + place * size, y + size * 0.95 * (1.0 - up)];
+            App::name(u, i + first, at, size, ease((t - opens - 0.55) / 0.3));
         }
-        if t < 2.0 { u.unclip(); }
+        if t < opens { u.unclip(); }
     }
 
     /// One letter of the name: ink on the curtain, white with a soft shadow in the room.
@@ -1388,7 +1506,7 @@ impl App {
         } else {
             // Cards follow the finger and snap, as in Bevel's picker (Open UI 1641945550).
             let area = rect(r.x + 8.0, r.y, w - 16.0, h - 84.0);
-            let me = id("cards") | 1 << 41;
+            let me = id("cards") | FIRM;
             let held = self.ui.grab(me, area);
             let shift = self.ui.p.at[0] - self.ui.p.start[0];
             if held && self.ui.p.released && shift.abs() > 46.0 {
@@ -1606,6 +1724,7 @@ impl App {
 
     /// Marks on the outline of the vase which show what can be dragged.
     fn handles(&mut self) {
+        self.marks.clear();
         let Some(i) = self.band else { return };
         let marks: Vec<f32> = match (self.tool, self.shown.coat.layers.get(i)) {
             (Tool::Carve, _) => self.shown.carve.get(i).map(|c| vec![c.at]).unwrap_or_default(),
@@ -1616,17 +1735,31 @@ impl App {
         let t = self.ui.theme;
         let m = self.view().matrix();
         let at = self.table() + Vec3::Y * self.shown.foot();
-        for v in marks {
+        for (end, v) in marks.into_iter().enumerate() {
             let v = v.clamp(0.0, 1.0);
+            let held = match self.hold { Hold::Zone(_, what, _) => what as usize == end || what == 2, Hold::Band(..) | Hold::Cut(..) => true, _ => false };
+            let k = self.ui.spring(id("mark") ^ (end as u64 + 1) << 8, if held { 1.0 } else { 0.0 }, SNAPPY).clamp(0.0, 1.0);
             for s in [-1.0, 1.0] {
                 let q = m.project_point3(at + vec3(s * (self.shown.wide(v) + 0.012), v * self.shown.height, 0.0));
-                let p = [(q.x * 0.5 + 0.5) * self.ui.w + s * 9.0, (0.5 - q.y * 0.5) * self.ui.h];
-                let b = rect(p[0] - 9.0, p[1] - 4.5, 18.0, 9.0);
-                self.ui.shadow(b, 4.5, 6.0, 0.35);
-                self.ui.flat(b, 4.5, t.panel);
-                self.ui.flat(b.grow(-2.2), 2.4, t.accent);
+                let p = [(q.x * 0.5 + 0.5) * self.ui.w + s * 17.0, (0.5 - q.y * 0.5) * self.ui.h];
+                self.marks.push((p, end as u8));
+                let b = rect(p[0] - 15.0, p[1] - 9.0, 30.0, 18.0).grow(2.5 * k);
+                self.ui.shadow(b, 9.0, 8.0, 0.35);
+                self.ui.flat(b, 9.0 + 2.5 * k, t.panel);
+                self.ui.flat(b.grow(-2.4), 6.8 + 2.5 * k, t.accent);
+                // Ribs, as on everything which wants to be pushed.
+                for y in [-2.4, 2.4] { self.ui.flat(rect(p[0] - 5.5, p[1] + y - 0.8, 11.0, 1.6), 0.8, t.on_accent); }
             }
         }
+    }
+
+    /// The mark under a finger which has just come down: whose it is, and which end.
+    fn grip(&self) -> Option<(usize, u8)> {
+        if !self.ui.p.pressed { return None }
+        let at = self.ui.p.at;
+        let far = |m: &[f32; 2]| ((m[0] - at[0]) * 0.8).hypot(m[1] - at[1]);
+        let near = self.marks.iter().map(|m| (far(&m.0), m.1)).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        (near.0 < 26.0).then_some((self.band?, near.1))
     }
 
     /// How close the vase is to the wish, along the top of the screen.
@@ -1746,6 +1879,12 @@ impl App {
         }
     }
 
+    /// Where a finger can leaf through a row: over the whole width, also across the keys at its end.
+    fn lane(&self, r: Rect) -> Rect {
+        let (x, w) = self.column();
+        rect(x, r.y, w, r.h)
+    }
+
     /// Row of owned colours. Returns a new choice.
     fn swatches(&mut self, name: &'static str, r: Rect, at: Option<u8>, none: bool) -> Option<Option<u8>> {
         let t = self.ui.theme;
@@ -1753,7 +1892,7 @@ impl App {
         let d = r.h;
         let step = d + 6.0;
         let n = list.len() + 1 + usize::from(none);
-        let off = self.ui.scroll(id(name), r, n as f32 * step - 6.0 - r.w, 0);
+        let off = self.ui.scroll(id(name), self.lane(r), n as f32 * step - 6.0 - r.w, 0);
         let mut out = None;
         self.ui.clip(rect(r.x - 6.0, r.y - 7.0, r.w + 12.0, r.h + 14.0));
         let mut x = r.x - off;
@@ -2085,7 +2224,7 @@ impl App {
     fn strip(&mut self, name: &'static str, r: Rect, kind: usize, list: &[u8], on: Option<u8>) -> Option<u8> {
         let t = self.ui.theme;
         let step = r.h + 6.0;
-        let off = self.ui.scroll(id(name), r, (list.len() + 1) as f32 * step - 6.0 - r.w, 0);
+        let off = self.ui.scroll(id(name), self.lane(r), (list.len() + 1) as f32 * step - 6.0 - r.w, 0);
         self.ui.clip(r.grow(5.0));
         let mut out = None;
         for (i, p) in list.iter().enumerate() {
@@ -2114,7 +2253,7 @@ impl App {
         let wide = r.h * 0.84;
         let step = wide + 8.0;
         let n = vase::FORMS.len();
-        let off = self.ui.scroll(id("formstrip"), r, n as f32 * step - 8.0 - r.w, 0);
+        let off = self.ui.scroll(id("formstrip"), self.lane(r), n as f32 * step - 8.0 - r.w, 0);
         self.ui.clip(rect(r.x - 6.0, r.y - 4.0, r.w + 12.0, r.h + 8.0));
         let mut out = None;
         for i in 0..n {
@@ -2135,7 +2274,7 @@ impl App {
     fn thumbs(&mut self, g: &mut Gfx, name: &'static str, r: Rect, kind: usize, list: &[u8]) -> Option<u8> {
         let t = self.ui.theme;
         let step = r.h + 6.0;
-        let off = self.ui.scroll(id(name) ^ (kind as u64 + 1) << 30, r, (list.len() + 1) as f32 * step - 6.0 - r.w, 0);
+        let off = self.ui.scroll(id(name) ^ (kind as u64 + 1) << 30, self.lane(r), (list.len() + 1) as f32 * step - 6.0 - r.w, 0);
         self.ui.clip(rect(r.x - 6.0, r.y - 4.0, r.w + 12.0, r.h + 8.0));
         let mut out = None;
         for (i, p) in list.iter().enumerate() {
@@ -2393,6 +2532,8 @@ impl App {
         if k < 0.004 && !open {
             // Also when the shop was pulled away with a card in it.
             if self.tried.take().is_some() || std::mem::take(&mut self.peek) { self.rewish = true; }
+            self.aside = 0.0;
+            self.ui.set(id("aside"), 0.0);
             return;
         }
         self.ui.live = open && self.reveal.is_none();
@@ -2405,13 +2546,34 @@ impl App {
         let tall = self.ui.h - top;
         let h = match which { Sheet::Settings => 568.0f32, Sheet::Languages => 490.0, Sheet::Shop => tall, Sheet::Wish => 470.0, Sheet::Daily => 566.0, Sheet::Shelf => 470.0, _ => 226.0 }.min(tall) + self.ui.safe[3];
         // A drag at the top pulls the sheet away.
-        let handle = id("handle") | 1 << 41;
+        let handle = id("handle") | FIRM;
         let y0 = self.ui.h - h;
         let held = self.ui.grab(handle, rect(0.0, y0, self.ui.w, 34.0));
         let pull = if held { (self.ui.p.at[1] - self.ui.p.start[1]).max(-20.0) } else { 0.0 };
         if held && self.ui.p.released && pull > 90.0 { self.sheet(Sheet::None); }
         let pull = self.ui.spring(id("pull"), if held && !self.ui.p.released { pull } else { 0.0 }, SNAPPY);
-        self.ui.shift = [0.0, (h + 40.0) * (1.0 - k) + pull];
+        // A swipe to either side leads back too: the sheet goes with the finger, and away with it.
+        let me = id("swipe");
+        if self.ui.live && self.ui.aside() { self.ui.p.owner = me; }
+        let mut side = 0.0;
+        if self.ui.p.owner == me && self.ui.p.at[0] > -999.0 {
+            side = self.ui.p.at[0] - self.ui.p.start[0];
+            if self.ui.p.released {
+                if side.abs() > BACK {
+                    if self.sheet == Sheet::Shop && self.trying.is_none() { self.learn("l_shop"); }
+                    self.back();
+                    if self.sheet == Sheet::None { self.aside = side.signum(); }
+                }
+                side = 0.0;
+            }
+        }
+        // Only the card moves while something is tried on.
+        let card = self.trying.is_some();
+        let (one, two) = if card { (0.0, side) } else { (side, 0.0) };
+        let gone = self.aside * (self.ui.w * 0.5 + w * 0.5 + 60.0);
+        let side = self.ui.spring(id("aside"), if self.aside != 0.0 { gone } else { one }, if self.aside != 0.0 { (260.0, 29.0) } else { (900.0, 60.0) });
+        self.ui.spring(id("cardside"), two, (900.0, 60.0));
+        self.ui.shift = [side, if self.aside != 0.0 { 0.0 } else { (h + 40.0) * (1.0 - k) } + pull];
         let r = rect(x - 10.0, y0, w + 20.0, h + 60.0);
         self.ui.shadow(r, 38.0, 30.0, 0.4);
         self.ui.slab(r, 38.0, t.panel);
@@ -2751,7 +2913,7 @@ impl App {
         let e = k.clamp(0.0, 1.0);
         self.ui.flat(rect(0.0, -200.0, self.ui.w, self.ui.h + 260.0), 0.0, [0.05, 0.05, 0.04, 0.50 * e]);
         self.ui.alpha = alpha * e;
-        self.ui.shift = [shift[0], shift[1] + 60.0 * (1.0 - k)];
+        self.ui.shift = [shift[0] + self.ui.spring_at(id("cardside")), shift[1] + 60.0 * (1.0 - k)];
         let w = r.w.min(380.0);
         let h = (r.h - 24.0).min(520.0);
         let c = rect(r.mid()[0] - w * 0.5, r.y + (r.h - h) * 0.5 - 8.0, w, h);
@@ -2919,17 +3081,35 @@ impl App {
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
         // Behind the closed curtain there is nothing to see.
-        if self.screen != Screen::Intro || self.since > 2.0 || self.frames < 3 {
+        let intro = self.screen == Screen::Intro;
+        if !intro || self.since > self.opens - 0.1 || self.frames < 3 {
             g.scene.draw(gl, &view, (w, h), to, &mut g.life, &mut g.crowd, self.soft);
-            g.scene.turning(gl, &view, self.angle);
-            let at = self.table();
-            let k = self.squash.x.clamp(-0.4, 0.4) * 0.22;
-            let shade = (1.0 - self.lift.x * 3.0).clamp(0.0, 1.0) * 0.62;
-            if shade > 0.01 { g.scene.shadow(gl, &view, vec3(0.0, room::TABLE, 0.0), self.shown.r[0].max(0.05), shade); }
-            g.scene.vase(gl, &view, &mut g.main, &self.shown, &self.look, turn(at, self.angle), [1.0 + k, 1.0 - k * 0.5], 0.0);
-            if !g.life.leg.i.is_empty() { g.scene.furry(gl, &view, &g.life.leg, vec3(0.4, -0.7, 0.0)); }
+            self.pot(g, &view);
+            if !g.life.leg.i.is_empty() { g.scene.furry(&g.gl, &view, &g.life.leg, vec3(0.4, -0.7, 0.0)); }
         }
-        self.ui.end(gl);
+        self.ui.end(&g.gl);
+        if intro {
+            // The wheel and its clay stand before the curtain, on the very place where the room has them.
+            unsafe {
+                g.gl.enable(glow::DEPTH_TEST);
+                g.gl.depth_mask(true);
+                g.gl.clear(glow::DEPTH_BUFFER_BIT);
+            }
+            let come = 1.0 - ease((self.since - 0.05) / 0.6);
+            let mut view = view;
+            view.shift[1] -= 1.3 * come * come;
+            self.pot(g, &view);
+        }
+    }
+
+    /// The head of the wheel and what stands on it.
+    fn pot(&self, g: &mut Gfx, view: &View) {
+        let gl = &g.gl;
+        g.scene.turning(gl, view, self.angle);
+        let k = self.squash.x.clamp(-0.4, 0.4) * 0.22;
+        let shade = (1.0 - self.lift.x * 3.0).clamp(0.0, 1.0) * 0.62;
+        if shade > 0.01 { g.scene.shadow(gl, view, vec3(0.0, room::TABLE, 0.0), self.shown.r[0].max(0.05), shade); }
+        g.scene.vase(gl, view, &mut g.main, &self.shown, &self.look, turn(self.table(), self.angle), [1.0 + k, 1.0 - k * 0.5], 0.0);
     }
 
     /// The wish on its card, in a small picture of its own.

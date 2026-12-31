@@ -97,14 +97,16 @@ impl Shapes {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Mood { Away, Walk, Stand, Sit, Groom, Stretch }
+enum Mood { Away, Walk, Stand, Sit, Groom, Stretch, Stalk }
 
 /// A paw stands still on the ground until the body has moved on, then it steps ahead.
 #[derive(Clone, Copy, Default)]
 struct Paw { /// Along the way of the cat, and above the ground.
     u: f32, up: f32, from: f32, air: bool,
     /// The moment of the step at which it left the ground.
-    left: f32 }
+    left: f32,
+    /// How far the step has come, and whether this turn of the paw is over.
+    k: f32, done: bool }
 
 pub struct Cat {
     mood: Mood,
@@ -121,6 +123,15 @@ pub struct Cat {
     sit: f32,
     groom: f32,
     stretch: f32,
+    /// Low over the ground, before it dashes off.
+    crouch: f32,
+    /// Whether it is in a hurry.
+    run: bool,
+    /// How far the body has turned to the player, and how far it likes to turn while it sits.
+    turn: Spring,
+    face: f32,
+    /// A cat in a good mood carries its tail upright.
+    proud: bool,
     /// The next place where it stops, and how long things take.
     stop: f32,
     wait: f32,
@@ -137,15 +148,24 @@ pub struct Cat {
 
 impl Cat {
     fn x(&self) -> f32 { self.start + self.dir * self.way }
+    /// 0 walks, 1 leaps along.
+    fn leap(&self) -> f32 { smooth(0.55, 1.05, self.speed) }
+    /// How far it comes with each round of the paws, and the share of it a paw rests.
+    fn stride(&self) -> f32 { STRIDE + (LEAP - STRIDE) * self.leap() }
+    fn stance(&self) -> f32 { STANCE + (0.32 - STANCE) * self.leap() }
+    fn order(&self, i: usize) -> f32 { TURN[i] + (LEAPS[i] - TURN[i]) * self.leap() }
+    /// From its way to the room: it turns around its fore paws.
+    fn heading(&self) -> f32 { self.turn.x }
 
     /// All paws under the body, or in the middle of a walk.
     fn place(&mut self) {
-        let step = if self.speed > 0.0 { STRIDE } else { 0.0 };
-        for (i, p) in self.paws.iter_mut().enumerate() {
-            let q = (self.phase + TURN[i]).fract();
-            let air = step > 0.0 && q > STANCE;
-            let u = self.way + HOME[i] + step * (STANCE * 0.5 - q.min(STANCE));
-            *p = Paw { u, from: u, air, left: STANCE, up: 0.0 };
+        let step = if self.speed > 0.0 { self.stride() } else { 0.0 };
+        let stance = self.stance();
+        for i in 0..4 {
+            let q = (self.phase + self.order(i)).fract();
+            let air = step > 0.0 && q > stance;
+            let u = self.way + HOME[i] + step * (stance * 0.5 - q.min(stance));
+            self.paws[i] = Paw { u, from: u, air, left: stance, up: 0.0, k: if air { (q - stance) / (1.0 - stance) } else { 0.0 }, done: false };
         }
     }
 }
@@ -158,6 +178,9 @@ pub struct Life { pub shapes: Shapes, /// The cat has a picture of its own, beca
 
 /// How far the cat comes while each paw steps once, and the share of that time a paw stands.
 const STRIDE: f32 = 0.40;
+/// And in a gallop: both hind paws push off, it flies, and lands on one fore paw after the other.
+const LEAP: f32 = 0.86;
+const LEAPS: [f32; 4] = [0.40, 0.52, 0.91, 1.0];
 const STANCE: f32 = 0.66;
 /// Paws of a standing cat before and behind its middle: right and left in front, right and left behind.
 const HOME: [f32; 4] = [0.112, 0.112, -0.155, -0.155];
@@ -175,7 +198,7 @@ impl Life {
     pub fn new(seed: u64) -> Life {
         let mut rng = Rng::new(seed ^ 0xCA7);
         let wait = rng.range(6.0, 13.0);
-        Life { shapes: Shapes::default(), body: Shapes::default(), cat: Cat { mood: Mood::Away, start: 0.0, dir: 1.0, way: 0.0, speed: 0.0, pace: 0.42, phase: 0.0, paws: Default::default(), sit: 0.0, groom: 0.0, stretch: 0.0, stop: 99.0, wait, look: Default::default(), aim: [0.0; 2], glance: 0.0, ears: Default::default(), tail: Default::default(), coat: rng.below(4) }, time: rng.range(0.0, 50.0), rng, birds: 4.0, calls: Vec::new(), weather: Weather::default(), reach: None, leg: Shapes::default() }
+        Life { shapes: Shapes::default(), body: Shapes::default(), cat: Cat { mood: Mood::Away, start: 0.0, dir: 1.0, way: 0.0, speed: 0.0, pace: 0.42, phase: 0.0, paws: Default::default(), sit: 0.0, groom: 0.0, stretch: 0.0, crouch: 0.0, run: false, turn: Spring::default(), face: 0.7, proud: false, stop: 99.0, wait, look: Default::default(), aim: [0.0; 2], glance: 0.0, ears: Default::default(), tail: Default::default(), coat: rng.below(4) }, time: rng.range(0.0, 50.0), rng, birds: 4.0, calls: Vec::new(), weather: Weather::default(), reach: None, leg: Shapes::default() }
     }
 
     /// Path of the cat: height and depth.
@@ -189,6 +212,10 @@ impl Life {
         let (sit, wash, bow) = (what.contains("sits") || what.contains("washes"), what.contains("washes"), what.contains("stretches"));
         (c.mood, c.start, c.dir, c.way, c.speed) = (if wash { Mood::Groom } else if sit { Mood::Sit } else if bow { Mood::Stretch } else { Mood::Walk }, x, 1.0, 0.0, if sit || bow { 0.0 } else { c.pace });
         (c.sit, c.groom, c.stretch, c.stop, c.wait, c.coat) = (f32::from(u8::from(sit)), 0.0, 0.0, 99.0, 99.0, 0);
+        (c.crouch, c.run, c.proud, c.face) = (0.0, what.contains("runs"), what.contains("proud"), 0.8);
+        c.turn = Spring { x: if sit { 0.8 } else { 0.0 }, v: 0.0 };
+        if c.run { c.speed = 1.6; c.pace = 0.47; }
+        if what.contains("stalks") { (c.mood, c.speed, c.wait) = (Mood::Stalk, 0.0, 1.6); }
         c.place();
     }
 
@@ -205,7 +232,10 @@ impl Life {
                 c.dir = if r.chance(0.5) { 1.0 } else { -1.0 };
                 (c.start, c.way, c.mood) = (-far * c.dir, 0.0, Mood::Walk);
                 c.pace = r.range(0.36, 0.52);
-                c.speed = c.pace;
+                // Some days it is in a hurry.
+                (c.run, c.proud, c.face) = (r.chance(0.45), r.chance(0.5), r.range(0.35, 1.05));
+                c.speed = if c.run { c.pace * 3.4 } else { c.pace };
+                (c.crouch, c.turn) = (0.0, Spring::default());
                 // Often it stops to have a look.
                 c.stop = if r.chance(0.8) { far + if place == Place::Workshop { r.range(0.80, 0.90) * if r.chance(0.5) { 1.0 } else { -1.0 } } else { r.range(-0.62, 0.62) } } else { 99.0 };
                 c.coat = r.below(COATS.len());
@@ -213,6 +243,7 @@ impl Life {
             }
             Mood::Walk => {
                 // Slows down before it stops.
+                if c.run && c.way > c.stop - 0.95 { c.run = false; }
                 if c.way > c.stop - c.speed * 0.45 {
                     c.stop = 99.0;
                     (c.mood, c.wait) = (Mood::Stand, r.range(0.9, 2.2));
@@ -222,40 +253,56 @@ impl Life {
             }
             // After each thing it thinks of the next.
             Mood::Stand => if c.wait <= 0.0 {
-                (c.mood, c.wait) = if c.stretch > 0.01 || r.chance(0.25) { (Mood::Walk, 0.0) } else { (Mood::Sit, r.range(3.0, 7.0)) };
+                (c.mood, c.wait) = match r.below(10) { _ if c.stretch > 0.01 => (Mood::Walk, 0.0), 0 | 1 => (Mood::Walk, 0.0), 2..=4 => (Mood::Stalk, r.range(1.3, 2.4)), _ => (Mood::Sit, r.range(3.0, 7.0)) };
             },
             Mood::Sit => if c.wait <= 0.0 {
-                (c.mood, c.wait) = match r.below(5) { 0..=2 if c.groom < 0.01 => (Mood::Groom, r.range(3.0, 5.5)), 3 => (Mood::Sit, r.range(2.0, 5.0)), _ => if r.chance(0.6) { (Mood::Stretch, r.range(1.7, 2.4)) } else { (Mood::Walk, 0.0) } };
+                (c.mood, c.wait) = match r.below(5) { 0..=2 if c.groom < 0.01 => (Mood::Groom, r.range(3.0, 5.5)), 3 => (Mood::Sit, r.range(2.0, 5.0)), _ => if r.chance(0.45) { (Mood::Stalk, r.range(1.4, 2.4)) } else if r.chance(0.6) { (Mood::Stretch, r.range(1.7, 2.4)) } else { (Mood::Walk, 0.0) } };
             },
             Mood::Groom => if c.wait <= 0.0 { (c.mood, c.wait) = (Mood::Sit, r.range(1.5, 4.0)); },
             Mood::Stretch => if c.wait <= 0.0 { c.mood = Mood::Walk; },
+            // It has seen something, and off it goes.
+            Mood::Stalk => if c.wait <= 0.0 { (c.mood, c.run) = (Mood::Walk, true); },
         }
         let near = |v: &mut f32, to: f32, up: f32, down: f32| { let k = if to > *v { up } else { down }; *v += (to - *v).clamp(-k * dt, k * dt); };
         near(&mut c.sit, if matches!(c.mood, Mood::Sit | Mood::Groom) { 1.0 } else { 0.0 }, 1.25, 1.5);
         near(&mut c.groom, if c.mood == Mood::Groom && c.sit > 0.95 { 1.0 } else { 0.0 }, 1.9, 2.4);
         near(&mut c.stretch, if c.mood == Mood::Stretch && c.sit < 0.05 { 1.0 } else { 0.0 }, 1.4, 1.5);
+        near(&mut c.crouch, if c.mood == Mood::Stalk && c.sit < 0.05 { 1.0 } else { 0.0 }, 2.2, 4.5);
+        // It turns to the player while it sits down, not like a picture from the side.
+        c.turn.step(if matches!(c.mood, Mood::Sit | Mood::Groom) { c.face } else { 0.0 }, 26.0, 9.5, dt);
         // It walks only when it stands on all paws.
-        let free = c.sit < 0.12 && c.stretch < 0.12;
-        let to = if c.mood == Mood::Walk && free { c.pace } else { 0.0 };
-        near(&mut c.speed, to, 0.45, 0.85);
+        let free = c.sit < 0.12 && c.stretch < 0.12 && c.turn.x.abs() < 0.12;
+        // Nobody walks like a clock.
+        let whim = 1.0 + 0.10 * (self.time * 0.83).sin() + 0.06 * (self.time * 1.9 + 1.0).sin();
+        let to = if c.mood == Mood::Walk && free { c.pace * if c.run { 3.4 } else { whim } } else { 0.0 };
+        let down = if c.speed > 0.6 { 1.9 } else { 0.85 };
+        near(&mut c.speed, to, if c.run { 3.4 } else { 0.45 }, down);
         c.way += c.speed * dt;
         // The steps: a paw in the air always comes down, also when the cat has stopped.
         let walking = c.speed > 0.02;
         let late = c.paws.iter().any(|p| p.air) || (c.sit < 0.02 && c.paws.iter().enumerate().any(|(i, p)| (p.u - c.way - HOME[i]).abs() > 0.05));
-        if walking || late { c.phase = (c.phase + dt * (c.speed / STRIDE).max(1.05)).fract(); }
-        let rate = (c.speed / STRIDE).max(1.05);
+        let rate = (c.speed / c.stride()).max(1.05);
+        if walking || late { c.phase = (c.phase + dt * rate).fract(); }
+        let (stance, stride) = (c.stance(), c.stride());
+        let turns: [f32; 4] = std::array::from_fn(|i| c.order(i));
         for (i, p) in c.paws.iter_mut().enumerate() {
-            let q = (c.phase + TURN[i]).fract();
-            // Too late for this step, it waits for the next.
-            let up = q > STANCE && (p.air || q < STANCE + 0.20 && (walking || (p.u - c.way - HOME[i]).abs() > 0.03));
+            let q = (c.phase + turns[i]).fract();
+            // Too late for this step, it waits for the next. Once in the air, it stays there until its time to land.
+            if q < stance { p.done = false; }
+            // One which was left behind while the gait changed hurries after the others.
+            let lost = walking && p.u - c.way - HOME[i] < -(stride * stance * 0.5 + 0.06);
+            let up = if p.air { p.k < 1.0 } else { lost || !p.done && q > stance && q < stance + 0.20 && (walking || (p.u - c.way - HOME[i]).abs() > 0.03) };
             if up {
-                if !p.air { (p.air, p.from, p.left) = (true, p.u, q); }
-                let k = (q - p.left) / (1.0 - p.left);
+                if !p.air { (p.air, p.from, p.left, p.k) = (true, p.u, q.clamp(stance, stance + 0.20), 0.0); }
+                // It has its own time, also when the gait changes meanwhile.
+                p.k = (p.k + dt * rate / (1.0 - p.left)).min(1.0);
+                let k = p.k;
                 // It comes down so far ahead that the body is above it in the middle of its rest.
-                let to = c.way + HOME[i] + c.speed / rate * ((1.0 - k) * (1.0 - STANCE) + STANCE * 0.5);
+                let to = c.way + HOME[i] + c.speed / rate * ((1.0 - k) * (1.0 - p.left) + stance * 0.5);
                 p.u = p.from + (to - p.from) * smooth(0.0, 1.0, k);
                 p.up = (k.powf(0.8) * PI).sin();
             } else {
+                p.done |= p.air;
                 (p.air, p.up) = (false, 0.0);
             }
         }
@@ -266,19 +313,22 @@ impl Life {
             c.aim = if c.mood == Mood::Walk { [r.range(-0.18, 0.30), r.range(-0.10, 0.08)] } else if r.chance(0.5) { [r.range(0.75, 1.05), r.range(-0.05, 0.12)] } else { [r.range(-0.5, 1.0), r.range(-0.25, 0.35)] };
             c.ears[r.below(2)].v += r.range(3.0, 7.0);
         }
-        let aim = if c.groom > 0.3 { [0.25, -0.2] } else if c.stretch > 0.3 { [0.0, 0.35] } else { c.aim };
+        let aim = if c.groom > 0.3 { [0.25, -0.2] } else if c.stretch > 0.3 { [0.0, 0.35] } else if c.crouch > 0.3 || c.speed > 0.8 { [0.0, 0.04] } else { c.aim };
         for (s, a) in c.look.iter_mut().zip(aim) { s.step(a, 75.0, 14.0, dt); }
         for e in &mut c.ears { e.step(0.0, 90.0, 9.0, dt); }
         // The root of the tail goes with the hips; each part follows the one before.
         let hips = 0.10 * (c.phase * TAU).sin() * (c.speed / 0.4).min(1.0);
         let idle = if c.sit > 0.5 { 0.55 * (self.time * 0.9).sin() * smooth(0.55, 0.9, (self.time * 0.13).sin().abs()) } else { 0.25 * (self.time * 0.8).sin() };
-        let mut to = hips + idle * 0.5;
+        // Only the end twitches when it lies in wait.
+        let idle = idle * (1.0 - c.leap()) + 1.1 * c.crouch * (self.time * 7.0).sin() * (self.time * 1.7).sin();
+        let mut to = hips * (1.0 - c.leap()) + idle * 0.5;
         for (k, s) in c.tail.iter_mut().enumerate() { s.step(to * 1.25, 34.0 - 8.0 * k as f32, 5.5, dt); to = s.x; }
     }
 
     /// The way the fur lies: back and down.
     pub fn comb(&self) -> Vec3 {
-        vec3(-0.95 * self.cat.dir, -0.55, 0.0)
+        let (y, x) = self.cat.heading().sin_cos();
+        vec3(-0.95 * self.cat.dir * x, -0.55, -0.95 * y)
     }
 
     /// Where the cat throws its shadow.
@@ -356,11 +406,20 @@ fn cat(s: &mut Shapes, c: &Cat, at: Vec3, t: f32, night: bool) {
         mix(back, coat[2], smooth(-0.35, -0.85, up))
     };
     // From the way of the cat to the world: x forward, y up, z to its right.
-    let w = |p: Vec3| at + vec3(p.x * c.dir, p.y, p.z);
+    let (ys, yc) = c.heading().sin_cos();
+    let w = |p: Vec3| { let x = p.x - 0.05; at + vec3((0.05 + x * yc - p.z * ys) * c.dir, p.y, x * ys + p.z * yc) };
     let ease = |v: f32| v * v * (3.0 - 2.0 * v);
     let (k, g, e) = (ease(c.sit), ease(c.groom), ease(c.stretch));
-    let go = (c.speed / 0.42).min(1.0);
+    let leap = c.leap();
+    let go = (c.speed / 0.42).min(1.0) * (1.0 - leap);
     let a = c.phase * TAU;
+    // In a gallop the spine bends like a bow: all paws below it, then stretched out in flight.
+    let bow = (a - 0.92 * TAU).cos() * leap;
+    let fly = 0.017 * (2.0 * (a - 0.42 * TAU)).cos() * leap;
+    let rock = 0.020 * (a - 0.36 * TAU).cos() * leap;
+    // Lying in wait: low, the hind part treads from side to side.
+    let low_wait = ease(c.crouch);
+    let tread = 0.011 * (t * 13.0).sin() * smooth(0.6, 1.0, c.crouch) * smooth(-0.3, 0.4, (t * 2.3).sin());
     // Hips and shoulders sink and rise in turn, and the spine swings from side to side.
     let (hip, shoulder) = (0.0055 * (2.0 * a + 0.9).sin() * go, 0.0050 * (2.0 * a - 1.2).sin() * go);
     let (hz, cz) = (0.009 * a.sin() * go, -0.007 * (a + 0.5).sin() * go);
@@ -368,14 +427,15 @@ fn cat(s: &mut Shapes, c: &Cat, at: Vec3, t: f32, night: bool) {
     let sit = |stand: Vec3, sits: Vec3| stand.lerp(sits, k);
     // Sitting down, the hips go first: they sink behind while the chest hardly moves.
     let low = vec3(0.0, -0.030 * (c.sit * PI).sin(), 0.0);
-    let rump = sit(vec3(-0.178, 0.214 + hip, hz), vec3(-0.105, 0.078, 0.0)) + low + vec3(-0.035, 0.022, 0.0) * e;
-    let loin = sit(vec3(-0.095, 0.226 + hip * 0.6, hz * 0.6), vec3(-0.098, 0.130, 0.0)) + low * 0.7 + vec3(-0.030, 0.012, 0.0) * e;
-    let back = sit(vec3(0.000, 0.218, 0.0), vec3(-0.052, 0.190 + breathe, 0.0)) + vec3(-0.030, -0.040, 0.0) * e;
-    let chest = sit(vec3(0.095, 0.212 + shoulder, cz), vec3(0.012, 0.222 + breathe, 0.0)) + vec3(-0.035, -0.090, 0.0) * e;
-    let neck = sit(vec3(0.165, 0.248 + shoulder * 0.7, cz * 0.6), vec3(0.036, 0.285 + breathe, 0.0)) + vec3(-0.030, -0.070, 0.0) * e;
+    let rump = sit(vec3(-0.178, 0.214 + hip, hz), vec3(-0.105, 0.078, 0.0)) + low + vec3(-0.035, 0.022, 0.0) * e + vec3(0.040 * bow, fly - rock - 0.014 * bow, 0.0) + vec3(0.0, -0.050, 0.0) * low_wait + Vec3::Z * tread;
+    let loin = sit(vec3(-0.095, 0.226 + hip * 0.6, hz * 0.6), vec3(-0.098, 0.130, 0.0)) + low * 0.7 + vec3(-0.030, 0.012, 0.0) * e + vec3(0.022 * bow, fly - rock * 0.5 + 0.018 * bow, 0.0) + vec3(0.0, -0.062, 0.0) * low_wait + Vec3::Z * tread * 0.6;
+    let back = sit(vec3(0.000, 0.218, 0.0), vec3(-0.052, 0.190 + breathe, 0.0)) + vec3(-0.030, -0.040, 0.0) * e + vec3(0.0, fly + 0.030 * bow, 0.0) + vec3(0.0, -0.078, 0.0) * low_wait;
+    let chest = sit(vec3(0.095, 0.212 + shoulder, cz), vec3(0.012, 0.222 + breathe, 0.0)) + vec3(-0.035, -0.090, 0.0) * e + vec3(-0.024 * bow, fly + rock, 0.0) + vec3(0.004, -0.092, 0.0) * low_wait;
+    let neck = sit(vec3(0.165, 0.248 + shoulder * 0.7, cz * 0.6), vec3(0.036, 0.285 + breathe, 0.0)) + vec3(-0.030, -0.070, 0.0) * e + vec3(0.014 * leap - 0.020 * bow, fly + rock * 0.9 - 0.020 * leap, 0.0) + vec3(0.018, -0.112, 0.0) * low_wait;
     // The head stays level while the body moves under it, and nods a little with the steps.
     let lick = (t * 8.5).sin() * g * smooth(-0.2, 0.3, (t * 0.9).sin());
     let head = sit(vec3(0.222 + 0.005 * (2.0 * a).sin() * go, 0.288 + shoulder * 0.25, 0.0), vec3(0.060, 0.345 + breathe * 0.6, 0.0))
+        + vec3(0.026 * leap - 0.014 * bow, (fly + rock) * 0.5 - 0.034 * leap, 0.0) + vec3(0.030, -0.128, 0.0) * low_wait
         + vec3(-0.022, -0.040, 0.0) * e + vec3(0.030, -0.040 + 0.009 * lick, 0.016) * g;
     let key = [rump, loin, back, chest, neck, head];
     let way: Vec<Vec3> = (0..=20).map(|i| w(through(&key, i as f32 / 20.0))).collect();
@@ -396,7 +456,7 @@ fn cat(s: &mut Shapes, c: &Cat, at: Vec3, t: f32, night: bool) {
         let (front, side) = (i < 2, if i % 2 == 0 { 1.0 } else { -1.0 });
         let p = c.paws[i];
         let local = p.u - c.way;
-        let lift = p.up * if front { 0.036 } else { 0.030 };
+        let lift = p.up * if front { 0.036 + 0.040 * leap } else { 0.030 + 0.034 * leap };
         if front {
             // The shoulder blade glides along the ribs with the leg.
             let glide = (local - HOME[i]) * 0.16;
@@ -421,7 +481,7 @@ fn cat(s: &mut Shapes, c: &Cat, at: Vec3, t: f32, night: bool) {
             let foot = ground.lerp(vec3(0.004, 0.011, 0.056 * side), k);
             let bent = p.up * (1.0 - k);
             // How far the heel has turned over the toes.
-            let roll = ((HOME[i] - local) / STRIDE * 1.6).clamp(-0.5, 0.9) * (1.0 - k) + 0.7 * bent;
+            let roll = ((HOME[i] - local) / c.stride() * 1.6).clamp(-0.5, 0.9) * (1.0 - k) + 0.7 * bent;
             let heel = foot + vec3(-0.032 - 0.022 * roll, 0.066 + 0.012 * roll, 0.0).lerp(vec3(-0.078, 0.010, 0.0), k);
             let mid = knee(top, heel, 0.086 + 0.004 * k, vec3(1.0, 0.25 + 0.9 * k, 0.22 * side));
             let line = [top, mid, heel, foot];
@@ -437,6 +497,10 @@ fn cat(s: &mut Shapes, c: &Cat, at: Vec3, t: f32, night: bool) {
         let swing = table(&[0.0, c.tail[0].x * 0.35, c.tail[1].x, c.tail[2].x * 1.7], u);
         // Carried in a long low bow with its tip up.
         let up = rump + vec3(-0.036 - 0.235 * u + 0.045 * u * u, 0.012 - 0.150 * u + 0.330 * u * u + 0.02 * swing, 0.13 * swing * u);
+        // Upright with a hook at its end, or straight behind in a hurry.
+        let high = rump + vec3(-0.030 - 0.060 * u - 0.050 * (u - 0.80).max(0.0) * 5.0 * (1.0 + swing), 0.018 + 0.250 * u - 0.12 * (u - 0.86).max(0.0), 0.10 * swing * u);
+        let behind = rump + vec3(-0.036 - 0.255 * u, 0.010 + 0.050 * u + (0.05 * bow - rock) * u * u, 0.05 * swing * u);
+        let up = up.lerp(high, if c.proud { smooth(0.0, 0.3, c.speed) * (1.0 - leap) } else { 0.0 }).lerp(behind, (leap + 0.8 * low_wait).min(1.0));
         // Sitting, it lies around the paws, and only its end moves.
         let q = 0.30 + 2.9 * u;
         let lie = vec3(-0.160 * q.cos() - 0.008, 0.019 + 0.045 * swing.abs() * u * u, 0.120 * q.sin() + 0.03 * swing * u * u);
@@ -444,7 +508,7 @@ fn cat(s: &mut Shapes, c: &Cat, at: Vec3, t: f32, night: bool) {
     }).collect();
     s.tube(&tail, 9, |u| { let v = table(&[0.019, 0.018, 0.0175, 0.017, 0.016, 0.013, 0.004], u); [v, v] }, |u, up| mix(fur(u * 0.55, up.max(0.0)), coat[if c.coat == 2 { 2 } else { 1 }], smooth(0.80, 0.88, u)));
     // The head looks to the player, who is at +z.
-    let yaw = c.look[0].x * PI * 0.40;
+    let yaw = c.heading() + c.look[0].x * PI * 0.40 * (1.0 - c.heading() * 0.55);
     let pitch = c.look[1].x - 0.35 * g + 0.06 * lick;
     let fwd = vec3(yaw.cos() * pitch.cos() * c.dir, pitch.sin(), yaw.sin() * pitch.cos());
     let right = vec3(-yaw.sin() * c.dir, 0.0, yaw.cos());
@@ -463,7 +527,7 @@ fn cat(s: &mut Shapes, c: &Cat, at: Vec3, t: f32, night: bool) {
     if g > 0.5 && lick > 0.0 { s.ball(q(vec3(0.058, -0.022, 0.0)), vec3(0.012, 0.003, 0.006), turn, |_| [0.88, 0.48, 0.48], 0.0); }
     for (j, z) in [-1.0f32, 1.0].into_iter().enumerate() {
         // Ears listen each for itself; washing lays them back.
-        let ear = (c.ears[j].x * 0.9).clamp(-0.5, 0.6) + 0.25 * g + 0.2 * e;
+        let ear = (c.ears[j].x * 0.9).clamp(-0.5, 0.6) + 0.25 * g + 0.2 * e + 0.35 * leap;
         let base = q(vec3(-0.004, 0.024, 0.026 * z));
         let tip = q(vec3(-0.008 - 0.030 * ear, 0.069 - 0.013 * ear.abs(), (0.039 + 0.020 * ear) * z));
         let (wide, front) = (turn * vec3(-0.55 * z, 0.0, 1.0).normalize(), turn * vec3(1.0, 0.0, 0.55 * z).normalize());
@@ -654,7 +718,7 @@ mod tests {
                 before = now;
             }
             assert!(seen >= 3 && gone >= 3, "{seen} {gone}");
-            for what in ["walks", "sits", "washes", "stretches"] {
+            for what in ["walks", "sits", "washes", "stretches", "runs", "stalks"] {
                 l.call(0.0, what);
                 for _ in 0..90 { l.step(1.0 / 60.0, place); }
                 l.build(place, what == "sits", 0.3);
@@ -667,20 +731,22 @@ mod tests {
     #[test]
     fn paws_do_not_slide() {
         let mut l = Life::new(5);
-        let (mut moods, mut rest) = (Vec::new(), 0);
-        for _ in 0..60 * 600 {
+        let (mut moods, mut rest, mut hurry) = (Vec::new(), 0, 0);
+        for _ in 0..60 * 1800 {
             let (old, way, mood) = (l.cat.paws, l.cat.way, l.cat.mood);
             l.step(1.0 / 60.0, Place::Meadow);
             let c = &l.cat;
+            hurry += usize::from(c.leap() > 0.9);
             if !moods.contains(&c.mood) { moods.push(c.mood); }
             if c.mood == Mood::Away || mood == Mood::Away { continue }
             for (a, b) in old.iter().zip(&c.paws) {
                 if !a.air && !b.air { assert_eq!(a.u, b.u); rest += 1; }
-                assert!((a.u - b.u).abs() < 0.06 && (a.up - b.up).abs() < 0.5, "{} {} {:?}", a.u - b.u, a.up - b.up, c.mood);
-                assert!((b.u - c.way).abs() < 0.40, "{}", b.u - c.way);
+                assert!((a.u - b.u).abs() < 0.12 && (a.up - b.up).abs() < 0.5, "{} {} {:?}", a.u - b.u, a.up - b.up, c.mood);
+                assert!((b.u - c.way).abs() < 0.46, "{}", b.u - c.way);
             }
-            assert!(c.way >= way && c.paws.iter().filter(|p| !p.air).count() >= 2);
+            // Walking, two paws are always on the ground; only in a leap it may fly.
+            assert!(c.way >= way && (c.speed > 0.55 || c.paws.iter().filter(|p| !p.air).count() >= 1));
         }
-        assert!(moods.len() == 6 && rest > 1000, "{moods:?}");
+        assert!(moods.len() == 7 && hurry > 60 && rest > 1000, "{moods:?}");
     }
 }

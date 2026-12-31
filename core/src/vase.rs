@@ -33,6 +33,8 @@ pub struct Vase {
     pub twist: f32,
     /// Handles, relief band, foot, rim.
     pub parts: [u8; 4],
+    /// How far each of them has grown while the vase comes into being, 1 is all of it. Never saved.
+    pub born: [f32; 4],
     /// Height of the relief band and size of the handles, 0 to 1.
     pub band_at: f32,
     pub handle_size: f32,
@@ -117,7 +119,29 @@ impl Vase {
             let v = i as f32 / (RINGS - 1) as f32;
             *r = 0.128 + 0.012 * (v * PI).sin() - 0.012 * v;
         }
-        Vase { r, height: 0.32, sides: 0, facet: 0.0, twist: 0.0, parts: [0; 4], band_at: 0.6, handle_size: 0.5, dents: Vec::new(), carve: Vec::new(), coat: Coat::default(), clay: 0, cracks: Vec::new(), paw: None }
+        Vase { r, height: 0.32, sides: 0, facet: 0.0, twist: 0.0, parts: [0; 4], born: [1.0; 4], band_at: 0.6, handle_size: 0.5, dents: Vec::new(), carve: Vec::new(), coat: Coat::default(), clay: 0, cracks: Vec::new(), paw: None }
+    }
+
+    /// This vase while it comes into being: `k` from a lump to the whole form, then `d` for all which is added to it.
+    pub fn thrown(&self, k: f32, d: f32) -> Vase {
+        let s = |t: f32| { let t = t.clamp(0.0, 1.0); t * t * t * (t * (6.0 * t - 15.0) + 10.0) };
+        let lump = Vase::lump();
+        let mut v = self.clone();
+        // First the hands draw it up, then the form grows from below.
+        let up = s(k / 0.50);
+        for i in 0..RINGS {
+            let h = i as f32 / (RINGS - 1) as f32;
+            let form = s((k - 0.22 - 0.24 * h) / 0.54);
+            let tube = 0.100 + 0.002 * (h * 21.0 + k * 16.0).sin() * (1.0 - form);
+            let r = lump.r[i] + (tube - lump.r[i]) * up;
+            v.r[i] = (r + (self.r[i] - r) * form).clamp(MIN_R, MAX_R);
+        }
+        v.height = lump.height + (self.height - lump.height) * s(k / 0.80);
+        let end = s((k - 0.50) / 0.50);
+        (v.facet, v.twist) = (self.facet * end, self.twist * end);
+        v.dents.iter_mut().for_each(|d| *d *= end);
+        v.born = [s((d - 0.25) / 0.60), s((d - 0.40) / 0.60), s(d / 0.45), s((d - 0.10) / 0.50)];
+        v
     }
 
     /// Something a customer could want. Uses only parts which are owned.
@@ -192,7 +216,7 @@ impl Vase {
             // A spout to pour from.
             let d = (a - PI * 0.5).rem_euclid(TAU);
             let d = d.min(TAU - d);
-            r += 0.05 * (-d * d * 9.0).exp() * smooth(0.8, 1.0, v);
+            r += 0.05 * self.born[3] * (-d * d * 9.0).exp() * smooth(0.8, 1.0, v);
         }
         r.clamp(MIN_R * 0.8, MAX_R * 1.12)
     }
@@ -204,16 +228,16 @@ impl Vase {
     }
 
     pub fn foot(&self) -> f32 {
-        [0.0, 0.02, 0.045, 0.085, 0.05][self.parts[2] as usize % FEET]
+        [0.0, 0.02, 0.045, 0.085, 0.05][self.parts[2] as usize % FEET] * self.born[2]
     }
 
     fn lift(&self, a: f32, v: f32) -> f32 {
-        let k = smooth(0.82, 1.0, v);
+        let k = smooth(0.82, 1.0, v) * self.born[3];
         match self.parts[3] {
             1 => 0.014 * (a * 6.0).sin() * k,
             2 => 0.026 * (1.0 - (a * 5.0).sin().abs()) * k,
             3 => { let d = (a - PI * 0.5).rem_euclid(TAU); let d = d.min(TAU - d); 0.018 * (-d * d * 8.0).exp() * k }
-            4 => 0.02 * if (a * 8.0).sin() > 0.0 { 1.0 } else { 0.0 } * smooth(0.95, 0.97, v),
+            4 => 0.02 * if (a * 8.0).sin() > 0.0 { 1.0 } else { 0.0 } * smooth(0.95, 0.97, v) * self.born[3],
             _ => 0.0,
         }
     }
@@ -262,13 +286,27 @@ impl Vase {
         g.finish(m);
         m.parts = m.i.len();
         self.handles(m);
+        let from = m.v.len();
         self.band(m);
+        let b = self.born[1];
+        if b < 1.0 {
+            // Comes out of the wall, one piece after the other all around.
+            for q in &mut m.v[from..] {
+                let a = q.p[0].atan2(q.p[2]);
+                let g = smooth(0.0, 1.0, b * 1.8 - 0.8 * a.rem_euclid(TAU) / TAU);
+                let deep = 1.0 - 0.028 * (1.0 - g) / q.p[0].hypot(q.p[2]).max(0.03);
+                (q.p[0], q.p[2]) = (q.p[0] * deep, q.p[2] * deep);
+            }
+        }
+        let from = m.v.len();
         self.feet(m);
+        for q in &mut m.v[from..] { q.p[1] *= self.born[2]; }
     }
 
     fn handles(&self, m: &mut Mesh) {
         let kind = self.parts[0];
-        if kind == 0 { return }
+        let born = self.born[0];
+        if kind == 0 || born <= 0.0 { return }
         let size = 0.55 + self.handle_size * 0.9;
         let count = match kind { 3 => 1, 6 => 3, 5 => 4, _ => 2 };
         let (v0, v1, reach, thick) = match kind {
@@ -294,14 +332,16 @@ impl Vase {
                 _ => (lo + dir * far - Vec3::Y * up * 0.05, hi + dir * far + Vec3::Y * up * 0.08),
             };
             let way: Vec<Vec3> = (0..=n).map(|i| {
-                let t = i as f32 / n as f32;
+                // A growing one climbs like a sprout from the lower place to the upper one.
+                let t = i as f32 / n as f32 * born;
                 let u = 1.0 - t;
                 lo * u * u * u + p * 3.0 * u * u * t + q * 3.0 * u * t * t + hi * t * t * t
             }).collect();
+            let thick = thick * smooth(0.0, 0.45, born);
             tube(m, &way, side, |t| thick * (0.8 + 0.2 * size) * (1.0 + 0.5 * (2.0 * t - 1.0).powi(4)), 14);
             // Where it was pressed onto the wall.
             for (q, k) in [(way[0], 1.5), (way[n], 1.4)] { ball(m, q + dir * 0.002, thick * k * (0.8 + 0.2 * size), 1.0); }
-            if kind == 4 { ball(m, way[n * 4 / 5] + dir * 0.012 + Vec3::Y * 0.012, 0.014 * size, 1.0); }
+            if kind == 4 { let k = smooth(0.6, 1.0, born); if k > 0.0 { ball(m, way[n * 4 / 5] + dir * 0.012 + Vec3::Y * 0.012, 0.014 * size * k, 1.0); } }
         }
     }
 
@@ -363,7 +403,8 @@ impl Vase {
     }
 
     fn feet(&self, m: &mut Mesh) {
-        let (f, r) = (self.foot(), self.r[0]);
+        if self.born[2] <= 0.0 { return }
+        let (f, r) = (self.foot() / self.born[2], self.r[0]);
         match self.parts[2] {
             1 => turned(m, &[(r * 0.9, 0.0), (r + 0.012, 0.001), (r + 0.016, 0.008), (r + 0.01, 0.018), (r * 0.98, f + 0.004)]),
             2 => for i in 0..3 { let a = TAU * i as f32 / 3.0 + 0.5; ball(m, vec3(a.sin() * r * 0.72, 0.025, a.cos() * r * 0.72), 0.026, 1.0); },
@@ -552,6 +593,24 @@ fn turned(m: &mut Mesh, rings: &[(f32, f32)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lump_becomes_exactly_the_vase() {
+        let mut rng = Rng::new(3);
+        for _ in 0..50 {
+            let v = Vase::random(&mut rng, &[vec![0], vec![0], vec![0], vec![0]], &[0], 3);
+            let (a, b) = (v.thrown(0.0, 0.0), v.thrown(1.0, 1.0));
+            assert!(a.height == Vase::lump().height && (b.height - v.height).abs() < 1e-4 && (b.facet - v.facet).abs() < 1e-4);
+            assert!(b.r.iter().zip(&v.r).all(|(p, q)| (p - q).abs() < 1e-4) && b.born == [1.0; 4]);
+            // No jumps on the way: in one picture nothing moves further than a few millimetres.
+            let mut last = a;
+            for i in 1..=140 {
+                let n = v.thrown(i as f32 / 140.0, 0.0);
+                assert!((n.height - last.height).abs() < 0.012 && n.r.iter().zip(&last.r).all(|(p, q)| (p - q).abs() < 0.007));
+                last = n;
+            }
+        }
+    }
 
     #[test]
     fn the_inside_never_shows_through() {

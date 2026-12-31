@@ -82,6 +82,17 @@ impl Layer {
     pub fn hue(&self) -> Hue {
         match self { Layer::Band { hue, .. } | Layer::Stroke { hue, .. } | Layer::Zone { hue, .. } | Layer::Tattoo { hue, .. } => *hue }
     }
+    /// The same while it appears: a pattern widens, a picture grows, a line is drawn.
+    fn grown(&self, k: f32) -> Layer {
+        let mut l = self.clone();
+        match &mut l {
+            Layer::Band { width, .. } => *width *= k,
+            Layer::Tattoo { size, .. } => *size *= k,
+            Layer::Stroke { points, .. } => { let n = (points.len() as f32 * k).ceil() as usize; points.truncate(n.max(1)); }
+            Layer::Zone { .. } => {}
+        }
+        l
+    }
     /// Zones lie under everything else.
     pub fn zone(&self) -> bool {
         matches!(self, Layer::Zone { .. })
@@ -566,6 +577,21 @@ fn blend(q: &mut [u8], rgb: [f32; 3], a: f32) {
 }
 
 impl Coat {
+    /// These colours with only a part of the patterns: `k` from none to all, one after the other.
+    pub fn grown(&self, k: f32) -> Coat {
+        let n = self.layers.iter().filter(|l| !l.zone()).count() as f32;
+        let mut i = 0.0;
+        let layers = self.layers.iter().filter_map(|l| {
+            if l.zone() { return Some(l.clone()) }
+            // Each begins while the one before is still on its way.
+            let long = 1.0 / (1.0 + (n - 1.0) * 0.5);
+            let t = ((k - i * 0.5 * long) / long).clamp(0.0, 1.0);
+            i += 1.0;
+            (t > 0.0).then(|| l.grown(t * t * (3.0 - 2.0 * t)))
+        }).collect();
+        Coat { layers, ..self.clone() }
+    }
+
     /// Colours only from what is owned.
     pub fn random(rng: &mut Rng, pigments: &[u8], patterns: &[u8], finishes: &[u8], tattoos: &[u8], level: u32) -> Coat {
         let base = Hue::new(rng.pick(pigments));

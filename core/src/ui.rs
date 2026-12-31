@@ -189,6 +189,8 @@ pub struct Ui {
     finger: Option<i32>,
     springs: HashMap<u64, Spring>,
     scrolls: HashMap<u64, Spring>,
+    /// Rows which go sideways, in this frame and the last one.
+    lanes: [Vec<Rect>; 2],
     pub cues: Vec<Cue>,
     /// False while something covers the parts below.
     pub live: bool,
@@ -202,8 +204,12 @@ pub const fn id(s: &str) -> u64 {
         h = (h ^ b[i] as u64).wrapping_mul(0x100_0000_01b3);
         i += 1;
     }
-    h | 1 << 40
+    // Bit 41 is kept for what holds on to the finger.
+    (h | 1 << 40) & !FIRM
 }
+
+/// Marks names which lists and the way back must not take the finger from.
+pub const FIRM: u64 = 1 << 41;
 
 impl Ui {
     pub fn new() -> Ui {
@@ -212,7 +218,7 @@ impl Ui {
         Ui {
             card: None, fonts, order: [2, 3, 4], glyphs: HashMap::new(), pen: [1, 1, 0], full: false, verts: Vec::new(), index: Vec::new(), batches: Vec::new(), clips: Vec::new(),
             px: 1.0, w: 1.0, h: 1.0, safe: [0.0; 4], time: 0.0, dt: 0.0, theme: LIGHT, alpha: 1.0, shift: [0.0; 2], p: Pointer::default(), events: Default::default(), finger: None,
-            springs: HashMap::new(), scrolls: HashMap::new(), cues: Vec::new(), live: true,
+            springs: HashMap::new(), scrolls: HashMap::new(), lanes: Default::default(), cues: Vec::new(), live: true,
         }
     }
 
@@ -262,6 +268,8 @@ impl Ui {
             }
         }
         p.delta = if p.pressed || p.at[0] < -999.0 { [0.0; 2] } else { [p.at[0] - old[0], p.at[1] - old[1]] };
+        self.lanes.swap(0, 1);
+        self.lanes[0].clear();
         self.verts.clear();
         self.index.clear();
         self.batches.clear();
@@ -330,24 +338,47 @@ impl Ui {
     /// Offset of a list which is `extra` longer than its window. `axis` 0 is sideways.
     pub fn scroll(&mut self, id: u64, r: Rect, extra: f32, axis: usize) -> f32 {
         let extra = extra.max(0.0);
-        let far = (self.p.at[axis] - self.p.start[axis]).abs() > 7.0 && (self.p.at[axis] - self.p.start[axis]).abs() > (self.p.at[1 - axis] - self.p.start[1 - axis]).abs();
-        let start = [self.p.start[0] - self.shift[0], self.p.start[1] - self.shift[1]];
-        if self.p.down && self.live && self.p.owner != id && far && r.has(start) && extra > 0.0 && self.p.owner & 1 << 41 == 0 { self.p.owner = id; }
-        let (dt, d, mine) = (self.dt, self.p.delta[axis], self.p.owner == id && self.p.down);
+        let p = self.p;
+        // A row is thin, fingers are not.
+        let r = if axis == 0 { rect(r.x - 10.0, r.y - 7.0, r.w + 20.0, r.h + 14.0) } else { r };
+        let start = [p.start[0] - self.shift[0], p.start[1] - self.shift[1]];
+        let mine = p.down && self.live && extra > 0.0 && p.owner & FIRM == 0 && r.has(start);
+        if axis == 0 && extra > 0.0 && self.live { self.lanes[0].push(r.moved(self.shift[0], self.shift[1])); }
+        let (along, across) = ((p.at[axis] - p.start[axis]).abs(), (p.at[1 - axis] - p.start[1 - axis]).abs());
+        let far = p.at[0] > -999.0 && along > 6.0 && along > across * 0.7;
+        let (dt, d) = (self.dt.max(0.001), p.delta[axis]);
         let s = self.scrolls.entry(id).or_insert(Spring { x: 0.0, v: 0.0 });
-        if mine {
+        // Touching a row which still glides stops it, and chooses nothing.
+        let catch = p.pressed && mine && s.v.abs() > 90.0;
+        if mine && p.owner != id && (far || catch) {
+            self.p.owner = id;
+            if far {
+                // Nothing of the way so far is lost.
+                s.x -= p.at[axis] - p.start[axis] - d;
+            }
+        }
+        if self.p.owner == id && p.down {
             // Rubber at both ends.
             let over = (-s.x).max(s.x - extra).max(0.0);
-            s.x -= d / (1.0 + over * 0.06);
-            s.v = s.v * 0.6 - d / dt.max(0.004) * 0.4;
+            s.x -= d / (1.0 + over * 0.05);
+            // What the finger did in the last moments; lifting it is not a stop.
+            if !p.released { s.v += (-d / dt - s.v) * (1.0 - (-dt / 0.035).exp()); }
+            s.v = s.v.clamp(-5000.0, 5000.0);
         } else {
             s.x += s.v * dt;
-            s.v *= (-dt * 4.2).exp();
+            s.v *= (-dt * 2.9).exp();
             let to = s.x.clamp(0.0, extra);
             if to != s.x { s.x += (to - s.x) * (1.0 - (-dt * 14.0).exp()); s.v *= (-dt * 18.0).exp(); }
-            if s.v.abs() < 2.0 { s.v = 0.0; }
+            if s.v.abs() < 4.0 { s.v = 0.0; }
         }
         s.x
+    }
+
+    /// Whether a finger which went sideways may mean "back": nobody holds it who needs it, and it did not begin in a row.
+    pub fn aside(&self) -> bool {
+        let p = &self.p;
+        let (x, y) = ((p.at[0] - p.start[0]).abs(), (p.at[1] - p.start[1]).abs());
+        p.down && p.at[0] > -999.0 && x > 16.0 && x > y * 1.5 && p.owner & FIRM == 0 && !self.scrolls.contains_key(&p.owner) && !self.lanes[1].iter().any(|r| r.has(p.start))
     }
 
     // Shapes -----------------------------------------------------------------
@@ -628,8 +659,7 @@ impl Ui {
         let t = self.theme;
         self.label(gl, s, r.x + 2.0, r.y + 7.0, 12.5, r.w - 4.0, Face::Text, Align::Left, t.soft);
         let bar = rect(r.x, r.y + 22.0, r.w, if track.is_some() { 12.0 } else { 6.0 });
-        // Bit 41 tells lists not to take the finger away.
-        let me = name | 1 << 41;
+        let me = name | FIRM;
         let held = self.grab(me, bar.grow(12.0));
         let grown = self.spring(name, if held && self.p.down { 1.0 } else { 0.0 }, BOUNCY);
         if let Some(c) = track {
@@ -731,3 +761,58 @@ impl Default for Ui {
 }
 
 const _: () = assert!(std::mem::size_of::<Vert>() == 44);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A finger which goes from `a` to `b`, with a frame for each step.
+    fn swipe(u: &mut Ui, a: [f32; 2], b: [f32; 2], steps: usize, mut f: impl FnMut(&mut Ui)) {
+        u.touch(Touch::Down, 0, a[0], a[1]);
+        u.begin(1.0 / 60.0);
+        f(u);
+        for i in 1..=steps {
+            let k = i as f32 / steps as f32;
+            u.touch(Touch::Move, 0, a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k);
+            u.begin(1.0 / 60.0);
+            f(u);
+        }
+        u.touch(Touch::Up, 0, b[0], b[1]);
+        for _ in 0..2 { u.begin(1.0 / 60.0); f(u); }
+    }
+
+    /// Every row follows the finger, whatever the things in it are called.
+    #[test]
+    fn rows_can_be_leafed_through() {
+        for name in ["basehue", "zonehue", "fadehue", "accent", "brushhue", "patterns", "tattoos", "carves", "formstrip", "handles", "a", "b", "c", "d", "e", "f"] {
+            let mut u = Ui::new();
+            let r = rect(20.0, 100.0, 300.0, 42.0);
+            let (mut off, mut clicks) = (0.0, 0);
+            let mut row = |u: &mut Ui| {
+                off = u.scroll(id(name), r, 600.0, 0);
+                for i in 0..20u64 { clicks += usize::from(u.press(id(name) ^ (i + 1) << 8, rect(r.x + 48.0 * i as f32 - off, r.y, 42.0, 42.0)).1); }
+                u.grab(id("panel"), rect(0.0, 80.0, 340.0, 200.0));
+            };
+            swipe(&mut u, [250.0, 120.0], [150.0, 130.0], 8, &mut row);
+            assert!(off > 95.0 && clicks == 0, "{name} {off} {clicks}");
+        }
+    }
+
+    #[test]
+    fn a_quick_flick_glides_on_and_a_touch_stops_it() {
+        let mut u = Ui::new();
+        let r = rect(20.0, 100.0, 300.0, 42.0);
+        let off = std::cell::Cell::new(0.0);
+        let row = |u: &mut Ui| off.set(u.scroll(id("row"), r, 3000.0, 0));
+        swipe(&mut u, [250.0, 120.0], [170.0, 120.0], 4, row);
+        let then = off.get();
+        for _ in 0..30 { u.begin(1.0 / 60.0); row(&mut u); }
+        assert!(off.get() > then + 200.0, "{then} {}", off.get());
+        u.touch(Touch::Down, 0, 100.0, 120.0);
+        u.begin(1.0 / 60.0);
+        row(&mut u);
+        let held = off.get();
+        for _ in 0..10 { u.begin(1.0 / 60.0); row(&mut u); }
+        assert!((off.get() - held).abs() < 0.5);
+    }
+}
