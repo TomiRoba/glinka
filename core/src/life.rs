@@ -106,7 +106,9 @@ struct Paw { /// Along the way of the cat, and above the ground.
     /// The moment of the step at which it left the ground.
     left: f32,
     /// How far the step has come, and whether this turn of the paw is over.
-    k: f32, done: bool }
+    k: f32, done: bool,
+    /// Angle of the bones above the toes to the ground, and of the toes themselves, in degrees.
+    lean: f32, toes: f32 }
 
 pub struct Cat {
     mood: Mood,
@@ -157,6 +159,15 @@ impl Cat {
     /// From its way to the room: it turns around its fore paws.
     fn heading(&self) -> f32 { self.turn.x }
 
+    /// How a paw is bent now: on the ground the heel rises slowly over the toes, in the air the paw first hangs
+    /// down and then opens for the landing. After angles measured on walking cats (J Neurosci 2011, 31:4636).
+    fn bent(&self, i: usize) -> (f32, f32) {
+        let (p, front) = (&self.paws[i], i < 2);
+        if p.air { return (table(if front { &[98.0, 136.0, 128.0, 82.0, 58.0] } else { &[96.0, 104.0, 82.0, 54.0, 42.0] }, p.k), table(&[-28.0, -62.0, -44.0, -6.0, 6.0], p.k)) }
+        let s = ((HOME[i] - p.u + self.way) / (self.stride() * self.stance()) + 0.5).clamp(0.0, 1.0);
+        (table(if front { &[58.0, 66.0, 74.0, 84.0, 98.0] } else { &[42.0, 50.0, 60.0, 74.0, 96.0] }, s), -28.0 * smooth(0.82, 1.0, s))
+    }
+
     /// All paws under the body, or in the middle of a walk.
     fn place(&mut self) {
         let step = if self.speed > 0.0 { self.stride() } else { 0.0 };
@@ -165,7 +176,8 @@ impl Cat {
             let q = (self.phase + self.order(i)).fract();
             let air = step > 0.0 && q > stance;
             let u = self.way + HOME[i] + step * (stance * 0.5 - q.min(stance));
-            self.paws[i] = Paw { u, from: u, air, left: stance, up: 0.0, k: if air { (q - stance) / (1.0 - stance) } else { 0.0 }, done: false };
+            self.paws[i] = Paw { u, from: u, air, left: stance, up: 0.0, k: if air { (q - stance) / (1.0 - stance) } else { 0.0 }, done: false, lean: 0.0, toes: 0.0 };
+            (self.paws[i].lean, self.paws[i].toes) = self.bent(i);
         }
     }
 }
@@ -177,7 +189,7 @@ pub struct Life { pub shapes: Shapes, /// The cat has a picture of its own, beca
     pub reach: Option<(Vec3, f32)>, pub leg: Shapes }
 
 /// How far the cat comes while each paw steps once, and the share of that time a paw stands.
-const STRIDE: f32 = 0.40;
+const STRIDE: f32 = 0.36;
 /// And in a gallop: both hind paws push off, it flies, and lands on one fore paw after the other.
 const LEAP: f32 = 0.86;
 const LEAPS: [f32; 4] = [0.40, 0.52, 0.91, 1.0];
@@ -186,6 +198,9 @@ const STANCE: f32 = 0.66;
 const HOME: [f32; 4] = [0.112, 0.112, -0.155, -0.155];
 /// A cat walks hind left, fore left, hind right, fore right.
 const TURN: [f32; 4] = [0.22, 0.72, 0.47, 0.97];
+/// Bones of a fore leg from the shoulder to the toes, and of a hind leg from the hip.
+const ARM: [f32; 3] = [0.074, 0.090, 0.032];
+const LEG: [f32; 3] = [0.092, 0.098, 0.066];
 const COATS: [[Rgb; 3]; 4] = [
     // Back, stripes, belly.
     [[0.86, 0.55, 0.30], [0.70, 0.36, 0.17], [0.96, 0.90, 0.82]],
@@ -306,6 +321,12 @@ impl Life {
                 (p.air, p.up) = (false, 0.0);
             }
         }
+        for i in 0..4 {
+            let (lean, toes) = c.bent(i);
+            let soft = 1.0 - (-dt * 30.0).exp();
+            c.paws[i].lean += (lean - c.paws[i].lean) * soft;
+            c.paws[i].toes += (toes - c.paws[i].toes) * soft;
+        }
         // The look jumps from one thing to the next and rests there.
         c.glance -= dt;
         if c.glance < 0.0 {
@@ -374,11 +395,33 @@ impl Life {
     }
 }
 
-/// Two bones from `a` to `b`, the knee towards `bend`.
-fn knee(a: Vec3, b: Vec3, l: f32, bend: Vec3) -> Vec3 {
+/// Where two bones of these lengths between `a` and `b` meet, the joint towards `bend`.
+fn joint(a: Vec3, b: Vec3, l: [f32; 2], bend: Vec3) -> Vec3 {
     let d = b - a;
-    let half = d.length() * 0.5;
-    a + d * 0.5 + (bend - d * bend.dot(d) / d.length_squared().max(1e-6)).normalize_or(Vec3::X) * (l * l - half * half).max(0.0).sqrt()
+    let far = d.length().max(1e-4);
+    let along = ((l[0] * l[0] - l[1] * l[1] + far * far) / (2.0 * far)).clamp(-l[0], l[0]);
+    // Overstretched, both bones share what is missing.
+    let along = if far > l[0] + l[1] { far * l[0] / (l[0] + l[1]) } else { along };
+    a + d / far * along + (bend - d * bend.dot(d) / (far * far)).normalize_or(Vec3::X) * (l[0] * l[0] - along * along).max(0.0).sqrt()
+}
+
+/// A leg from its upper end to the toes: the joint in its middle and the heel or wrist, which stands over the toes.
+fn bones(top: Vec3, foot: Vec3, lean: f32, l: [f32; 3], bend: Vec3) -> [Vec3; 4] {
+    let (y, x) = lean.to_radians().sin_cos();
+    let low = foot + vec3(-x, y, 0.0) * l[2];
+    [top, joint(top, low, [l[0], l[1]], bend), low, foot]
+}
+
+/// Straight bones with joints which show under the skin: one point at each end, one in each bone, three at each joint.
+fn limb(j: &[Vec3]) -> Vec<Vec3> {
+    let mut l = vec![j[0]];
+    for i in 1..j.len() {
+        l.push((j[i - 1] + j[i]) * 0.5);
+        if i + 1 == j.len() { l.push(j[i]); break }
+        let (a, b) = (j[i].lerp(j[i - 1], 0.22), j[i].lerp(j[i + 1], 0.22));
+        l.extend([a, j[i] * 0.6 + (a + b) * 0.2, b]);
+    }
+    l
 }
 
 /// A smooth line through some points.
@@ -456,38 +499,32 @@ fn cat(s: &mut Shapes, c: &Cat, at: Vec3, t: f32, night: bool) {
         let (front, side) = (i < 2, if i % 2 == 0 { 1.0 } else { -1.0 });
         let p = c.paws[i];
         let local = p.u - c.way;
-        let lift = p.up * if front { 0.036 + 0.040 * leap } else { 0.030 + 0.034 * leap };
+        let lift = p.up * if front { 0.022 + 0.045 * leap } else { 0.019 + 0.042 * leap };
         if front {
-            // The shoulder blade glides along the ribs with the leg.
-            let glide = (local - HOME[i]) * 0.16;
-            let top = vec3(chest.x + 0.014 + glide, chest.y - 0.012 + 0.008 * p.up, chest.z + 0.033 * side);
-            let rest = vec3(chest.x + 0.044, 0.0, 0.0).x;
-            let ground = vec3(local + 0.120 * e, 0.012 + lift, 0.026 * side);
-            let mut foot = ground.lerp(vec3(rest, 0.012, 0.024 * side), k);
+            // The shoulder blade glides along the ribs with the leg, which makes its step longer.
+            let glide = (local - HOME[i]) * 0.42;
+            let top = vec3(chest.x + 0.026 + glide * (1.0 - k), chest.y - 0.022 + 0.004 * p.up, chest.z + 0.031 * side);
+            let blade = vec3(chest.x - 0.016 - glide * 0.35, chest.y + 0.034 + 0.005 * p.up, chest.z + 0.022 * side);
+            let ground = vec3(local + 0.120 * e, 0.012 + lift, 0.022 * side);
+            let mut foot = ground.lerp(vec3(chest.x + 0.044, 0.012, 0.023 * side), k);
             // Washing, one paw goes to the mouth.
-            if i == 0 { foot = foot.lerp(head + vec3(0.046, -0.050 + 0.012 * lick, 0.004), g); }
-            let bent = p.up * (1.0 - k) + if i == 0 { g * 1.3 } else { 0.0 };
-            let wrist = foot + vec3(-0.004 - 0.030 * bent, 0.040 - 0.004 * bent, 0.002 * side);
-            let elbow = knee(top, wrist, 0.092, vec3(-1.0, 0.15, 0.25 * side).lerp(vec3(0.25, -1.0, 0.5), if i == 0 { g } else { 0.0 }));
-            let line = [top, elbow, wrist, foot];
-            let way: Vec<Vec3> = (0..=15).map(|j| w(through(&line, j as f32 / 15.0))).collect();
-            s.tube(&way, 9, |u| { let v = table(&[0.004, 0.032, 0.033, 0.028, 0.022, 0.018, 0.016, 0.0145, 0.014, 0.013], u); [v, v * 0.92] }, |u, up| mix(fur(0.30 + u * 0.10, 0.3 + 0.3 * up), coat[2], smooth(0.80, 0.97, u) * 0.8));
-            paw(s, &w, foot, bent, side, c.dir, coat[2]);
+            let wash = if i == 0 { g } else { 0.0 };
+            foot = foot.lerp(head + vec3(0.046, -0.050 + 0.012 * lick, 0.004), wash);
+            let lean = p.lean + (76.0 - p.lean) * k + 58.0 * wash;
+            let [top, elbow, wrist, foot] = bones(top, foot, lean, ARM, vec3(-1.0, 0.0, 0.10 * side).lerp(vec3(0.25, -1.0, 0.5), wash));
+            let way: Vec<Vec3> = limb(&[blade, top, elbow, wrist, foot]).into_iter().map(w).collect();
+            s.tube(&way, 10, |u| { let v = table(&[0.010, 0.027, 0.033, 0.035, 0.033, 0.030, 0.0255, 0.0235, 0.0210, 0.0172, 0.0142, 0.0140, 0.0132, 0.0128, 0.0125], u); [v, v * 0.84] }, |u, up| mix(fur(0.265 + u * 0.10, 0.3 + 0.3 * up), coat[2], smooth(0.78, 0.92, u) * 0.8));
+            paw(s, &w, foot, (p.toes * (1.0 - k) - 66.0 * wash).to_radians(), side, c.dir, coat[2]);
         } else {
-            let glide = (local - HOME[i]) * 0.10;
-            let top = vec3(rump.x + 0.030 + glide, rump.y - 0.004, rump.z + (0.034 + 0.016 * k) * side);
-            let ground = vec3(local, 0.012 + lift, 0.030 * side);
+            let glide = (local - HOME[i]) * 0.05;
+            let top = vec3(rump.x + 0.028 + glide, rump.y - 0.006, rump.z + (0.030 + 0.018 * k) * side);
+            let ground = vec3(local, 0.012 + lift, 0.025 * side);
             // Sitting, the whole foot lies on the ground, before the hips.
             let foot = ground.lerp(vec3(0.004, 0.011, 0.056 * side), k);
-            let bent = p.up * (1.0 - k);
-            // How far the heel has turned over the toes.
-            let roll = ((HOME[i] - local) / c.stride() * 1.6).clamp(-0.5, 0.9) * (1.0 - k) + 0.7 * bent;
-            let heel = foot + vec3(-0.032 - 0.022 * roll, 0.066 + 0.012 * roll, 0.0).lerp(vec3(-0.078, 0.010, 0.0), k);
-            let mid = knee(top, heel, 0.086 + 0.004 * k, vec3(1.0, 0.25 + 0.9 * k, 0.22 * side));
-            let line = [top, mid, heel, foot];
-            let way: Vec<Vec3> = (0..=16).map(|j| w(through(&line, j as f32 / 16.0))).collect();
-            s.tube(&way, 10, |u| { let v = table(&[0.004, 0.046, 0.049, 0.041, 0.032, 0.024, 0.017, 0.0145, 0.014, 0.013], u) * (1.0 + 0.16 * k * (1.0 - u)); [v, v * 0.80] }, |u, up| mix(fur(0.05 + u * 0.12, 0.3 + 0.3 * up), coat[2], smooth(0.86, 0.98, u) * 0.8));
-            paw(s, &w, foot, bent, side, c.dir, coat[2]);
+            let j = bones(top, foot, p.lean + (4.0 - p.lean) * k, LEG, vec3(1.0, 0.9 * k, 0.10 * side + 0.12 * k * side));
+            let way: Vec<Vec3> = limb(&j).into_iter().map(w).collect();
+            s.tube(&way, 10, |u| { let v = table(&[0.034, 0.045, 0.037, 0.0315, 0.0270, 0.0215, 0.0150, 0.0150, 0.0135, 0.0126, 0.0125], u) * (1.0 + 0.16 * k * (1.0 - u)); [v, v * (0.76 + 0.10 * u)] }, |u, up| mix(fur(0.05 + u * 0.12, 0.3 + 0.3 * up), coat[2], smooth(0.84, 0.97, u) * 0.8));
+            paw(s, &w, foot, (p.toes * (1.0 - k)).to_radians(), side, c.dir, coat[2]);
         }
     }
     s.hair = Some(1.0);
@@ -548,11 +585,11 @@ fn cat(s: &mut Shapes, c: &Cat, at: Vec3, t: f32, night: bool) {
     }
 }
 
-/// Toes and pad; a lifted paw hangs down.
-fn paw(s: &mut Shapes, w: &impl Fn(Vec3) -> Vec3, foot: Vec3, bent: f32, side: f32, dir: f32, c: Rgb) {
+/// Toes and pad, lifted or hanging by an angle.
+fn paw(s: &mut Shapes, w: &impl Fn(Vec3) -> Vec3, foot: Vec3, pitch: f32, side: f32, dir: f32, c: Rgb) {
     s.hair = Some(0.14);
-    let turn = Mat3::from_rotation_z(-0.9 * bent * dir);
-    let d = Mat3::from_rotation_z(-0.9 * bent);
+    let turn = Mat3::from_rotation_z(pitch * dir);
+    let d = Mat3::from_rotation_z(pitch);
     s.ball(w(foot + d * vec3(0.006, 0.000, 0.0)), vec3(0.021, 0.0135, 0.0165), turn, |_| c, 0.0);
     for z in [-1.0f32, 0.0, 1.0] { s.ball(w(foot + d * vec3(0.021 - 0.003 * z.abs(), -0.003, 0.0090 * z + 0.001 * side)), vec3(0.0095, 0.0080, 0.0062), turn, |_| mix(c, [0.8, 0.7, 0.65], 0.12), 0.0); }
 }
@@ -725,6 +762,35 @@ mod tests {
                 assert!(l.body.v.len() > 1000 && l.shapes.v.len() < 60_000 && l.shapes.v.iter().chain(&l.body.v).all(|v| v.p.iter().all(|p| p.is_finite())));
             }
         }
+    }
+
+    /// The joints of a walking cat bend as far as those of a living one, and its bones keep their length.
+    #[test]
+    fn legs_bend_like_those_of_a_cat() {
+        let mut l = Life::new(5);
+        l.call(0.0, "walks");
+        let angle = |a: Vec3, b: Vec3, c: Vec3| (a - b).angle_between(c - b).to_degrees();
+        let mut seen = [[180.0f32, 0.0f32]; 4];
+        let mut old: Option<[[Vec3; 4]; 4]> = None;
+        for n in 0..400 {
+            l.step(1.0 / 60.0, Place::Meadow);
+            if n < 90 { continue }
+            let now: [[Vec3; 4]; 4] = std::array::from_fn(|i| {
+                let (p, front) = (l.cat.paws[i], i < 2);
+                let at = p.u - l.cat.way;
+                let swing = at - HOME[i];
+                let (top, lift) = if front { (vec3(0.121 + swing * 0.42, 0.190, 0.0), 0.022) } else { (vec3(-0.150 + swing * 0.05, 0.208, 0.0), 0.019) };
+                let b = if front { ARM } else { LEG };
+                let j = bones(top, vec3(at, 0.012 + lift * p.up, 0.0), p.lean, b, if front { -Vec3::X } else { Vec3::X });
+                for k in 0..3 { assert!(((j[k + 1] - j[k]).length() - b[k]).abs() < 0.004, "{i} {k} {}", (j[k + 1] - j[k]).length()); }
+                for (s, a) in seen[if front { 0 } else { 2 }..].iter_mut().zip([angle(j[0], j[1], j[2]), angle(j[1], j[2], j[3])]) { *s = [s[0].min(a), s[1].max(a)]; }
+                j
+            });
+            if let Some(o) = old { for (a, b) in o.iter().flatten().zip(now.iter().flatten()) { assert!((*a - *b).length() < 0.035, "jumps {}", (*a - *b).length()); } }
+            old = Some(now);
+        }
+        let [elbow, _, knee, heel] = seen;
+        assert!(elbow[0] > 95.0 && elbow[1] > 140.0 && knee[0] > 65.0 && knee[1] > 105.0 && knee[1] < 145.0 && heel[0] > 80.0 && heel[1] < 142.0, "{seen:?}");
     }
 
     /// What makes a walk look real: paws rest on the ground, and nothing jumps.

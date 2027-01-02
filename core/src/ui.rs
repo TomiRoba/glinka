@@ -574,13 +574,13 @@ impl Ui {
         }
         let (x, y) = (self.pen[0], self.pen[1]);
         bind(gl, 0, Some(card.text));
-        // With an empty edge, or old letters would shine through.
-        let (w, h) = (m.width + 1, m.height + 1);
+        // With an empty edge all around, or old letters would shine through.
+        let (w, h) = (m.width + 2, m.height + 2);
         let mut data = vec![0u8; w * h];
-        for r in 0..m.height { data[r * w..r * w + m.width].copy_from_slice(&px[r * m.width..(r + 1) * m.width]); }
+        for r in 0..m.height { data[(r + 1) * w + 1..(r + 1) * w + 1 + m.width].copy_from_slice(&px[r * m.width..(r + 1) * m.width]); }
         unsafe {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32, h as i32, glow::LUMINANCE, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&data)));
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x as i32 - 1, y as i32 - 1, w as i32, h as i32, glow::LUMINANCE, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&data)));
         }
         self.pen[0] += m.width + 1;
         self.pen[2] = self.pen[2].max(m.height);

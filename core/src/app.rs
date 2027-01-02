@@ -92,6 +92,11 @@ pub struct App {
     tried: Option<((usize, u8, u32), Vase)>,
     angle: f32,
     spin: f32,
+    /// The same for the vase in a picture: the wish, the vase of the day, a thing which is tried on.
+    card_angle: f32,
+    card_spin: f32,
+    /// Whether a finger turned it already, or it still shows its best side by itself.
+    card_touched: bool,
     recut: bool,
     cut_wait: f32,
     /// How high the vase is above the wheel.
@@ -188,6 +193,11 @@ pub struct App {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hold { None, Turn, Pull(f32), Lift, Dent, Soothe, Band(usize, f32), Cut(usize, f32), Ink(usize, f32, f32), Zone(usize, u8, f32), Stroke, Gold }
 
+/// The finger on a vase in a picture, which neither lists nor the swipe back may take away.
+const CARD: u64 = 1 << 42 | FIRM;
+/// How fast such a vase turns by itself.
+const CARD_SPIN: f32 = 0.5;
+
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(4)
@@ -247,7 +257,7 @@ impl App {
         let coins = save.coins as f32;
         let mut a = App {
             stored: save.text(), save, ui, lang, gfx: None, size: (1, 1), rng, screen: Screen::Intro, sheet: Sheet::None, last_sheet: Sheet::None, since: 0.0,
-            shown: Vase::lump(), look: Look::DONE, remesh: true, repaint: true, recut: true, cut_wait: 0.0, rewish: true, trying: None, tried: None, angle: 0.4, spin: 0.35,
+            shown: Vase::lump(), look: Look::DONE, remesh: true, repaint: true, recut: true, cut_wait: 0.0, rewish: true, trying: None, tried: None, angle: 0.4, spin: 0.35, card_angle: 0.0, card_spin: CARD_SPIN, card_touched: false,
             lift: Spring { x: 0.0, v: 0.0 }, squash: Spring { x: 0.0, v: 0.0 }, camera: [Spring { x: 0.0, v: 0.0 }; 7], tool: Tool::Wheel, hold: Hold::None, undo: Vec::new(),
             size_of: 0.4, pull_out: true, part: 0, layer_of_color: 0, band: None, form_tab: 0, now, daily: Order::daily(day), peek: false, weather: Weather::default(), forced: None, told: ([-1.0; 3], 0.0), cat_due: None, visit: None, asking: false, burst: false, chosen: None, marks: Vec::new(), made: None, opens: 4.7, rush: false, aside: 0.0, leaving: None, hue: Hue::new(2), brush: 0.3, repeat: 1, soft: 1.0, kiln: 0.0, turns: 0.1, hurry: 1.0, cat: None, guests: [0; PEOPLE], gone: false, last: Vec::new(), draw_lots: seed ^ 0x6E57, order_at: 0, auction: None, score: None, sold: None, shop: 0,
             coins, reveal: None, flip: None, open: None, check: None, update: Update::None, store: 0.0, window: 0.0, longest: 0.0, warm: false, frames: 0, drawn: 0, scale: 1.0, paused: false, lesson_time: 0.0, full: false, cheered: false, bubble: None, worked: 0.0,
@@ -383,7 +393,7 @@ impl App {
         self.sheet = s;
         if s != Sheet::Leave { self.leaving = None; }
         // One which was swiped away comes again from below.
-        if s != Sheet::None && self.aside != 0.0 { self.aside = 0.0; self.ui.set(id("sheet"), 0.0); self.ui.set(id("aside"), 0.0); }
+        if s != Sheet::None && self.aside != 0.0 { self.aside = 0.0; self.ui.set(id("sheet"), 0.0); self.ui.set(id("sheetside"), 0.0); }
         self.trying = None;
         self.lesson_time = 0.0;
     }
@@ -682,6 +692,7 @@ impl App {
         self.ui.spring(id("shift"), c / self.ui.h * 0.86, GENTLE);
         self.coins += (self.save.coins as f32 - self.coins) * (1.0 - (-dt * 7.0).exp());
         self.angle += self.spin * dt;
+        self.turn_by_itself(dt);
         g.scene.night = self.save.dark;
         g.scene.place = self.place();
         // While a vase is baked, hours fly by.
@@ -1441,6 +1452,26 @@ impl App {
         } else {
             self.spin += (0.4 * if self.spin < 0.0 { -1.0 } else { 1.0 } - self.spin) * (1.0 - (-self.ui.dt * 1.5).exp());
         }
+    }
+
+    /// Lets a finger turn the vase in a picture. Tells when the finger leaves it.
+    fn turn_card(&mut self, r: Rect) -> bool {
+        if !self.ui.grab(CARD, r) || !self.ui.p.down { return false }
+        let d = self.ui.p.delta[0] * 0.011;
+        if d != 0.0 { self.card_touched = true; }
+        self.card_angle += d;
+        if !self.ui.p.released { self.card_spin = (self.card_spin * 0.6 + d / self.ui.dt.max(0.004) * 0.4).clamp(-9.0, 9.0); }
+        self.ui.p.released
+    }
+
+    fn turn_by_itself(&mut self, dt: f32) {
+        if self.ui.p.owner == CARD { return }
+        // A tattoo sits on one side, so that stays in view until somebody turns it away.
+        let tattoo = matches!(self.tried, Some(((7, ..), _)));
+        if tattoo && !self.card_touched { (self.card_angle, self.card_spin) = (0.75 * (self.ui.time * 0.9).sin(), 0.0); return }
+        let calm = if tattoo { 0.0 } else if self.card_spin < 0.0 { -CARD_SPIN } else { CARD_SPIN };
+        self.card_spin += (calm - self.card_spin) * (1.0 - (-dt * 1.5).exp());
+        self.card_angle = (self.card_angle + self.card_spin * dt) % TAU;
     }
 
     fn update_pill(&mut self, g: &mut Gfx, r: Rect) {
@@ -2533,7 +2564,7 @@ impl App {
             // Also when the shop was pulled away with a card in it.
             if self.tried.take().is_some() || std::mem::take(&mut self.peek) { self.rewish = true; }
             self.aside = 0.0;
-            self.ui.set(id("aside"), 0.0);
+            self.ui.set(id("sheetside"), 0.0);
             return;
         }
         self.ui.live = open && self.reveal.is_none();
@@ -2571,7 +2602,7 @@ impl App {
         let card = self.trying.is_some();
         let (one, two) = if card { (0.0, side) } else { (side, 0.0) };
         let gone = self.aside * (self.ui.w * 0.5 + w * 0.5 + 60.0);
-        let side = self.ui.spring(id("aside"), if self.aside != 0.0 { gone } else { one }, if self.aside != 0.0 { (260.0, 29.0) } else { (900.0, 60.0) });
+        let side = self.ui.spring(id("sheetside"), if self.aside != 0.0 { gone } else { one }, if self.aside != 0.0 { (260.0, 29.0) } else { (900.0, 60.0) });
         self.ui.spring(id("cardside"), two, (900.0, 60.0));
         self.ui.shift = [side, if self.aside != 0.0 { 0.0 } else { (h + 40.0) * (1.0 - k) } + pull];
         let r = rect(x - 10.0, y0, w + 20.0, h + 60.0);
@@ -2621,7 +2652,12 @@ impl App {
                     for h in l { self.ui.slab(rect(x, y - 14.0, 28.0, 28.0), 14.0, hue_color(h)); x += 34.0; }
                     self.ui.text(&g.gl, s, x + 8.0, y, 15.0, Face::Head, Align::Left, t.soft);
                 }
-                if self.ui.grab(id("wishturn"), body) && self.ui.p.released { self.sheet(Sheet::None); }
+                // A tap or a pull downwards closes it, a finger which goes sideways turns the vase.
+                if self.turn_card(body) {
+                    let p = self.ui.p;
+                    let (dx, dy) = ((p.at[0] - p.start[0]).abs(), p.at[1] - p.start[1]);
+                    if p.at[0] > -999.0 && (dx.max(dy.abs()) < 10.0 || dy > 90.0 && dy > dx) { self.sheet(Sheet::None); }
+                }
             }
             Sheet::None => {}
         }
@@ -2644,6 +2680,7 @@ impl App {
         if let (Some(c), true) = (&g.card, self.peek) {
             let ih = field.h - 8.0;
             self.ui.image(c.t, rect(field.mid()[0] - ih * 0.41, field.y + 4.0, ih * 0.82, ih), [0.0, 0.0, 1.0, 1.0]);
+            self.turn_card(field);
         }
         let y = field.y + field.h + 24.0;
         let [last, best, row] = self.save.daily;
@@ -2889,6 +2926,7 @@ impl App {
         self.trying = Some((kind, i, cost));
         self.tried = Some(((kind, i, cost), wearing(own, kind, i)));
         self.rewish = true;
+        self.card_touched = false;
         self.ui.cue(Cue::Open);
     }
 
@@ -2925,6 +2963,7 @@ impl App {
         if let Some(p) = &g.card {
             let ih = field.h - 40.0;
             self.ui.image(p.t, rect(field.mid()[0] - ih * 0.41, field.y + 4.0, ih * 0.82, ih), [0.0, 0.0, 1.0, 1.0]);
+            self.turn_card(field);
         }
         let chip = rect(field.x + 10.0, field.y + 10.0, 54.0, 54.0);
         self.ui.slab(chip, 17.0, t.panel);
@@ -3124,12 +3163,10 @@ impl App {
             g.gl.clear_color(0.0, 0.0, 0.0, 0.0);
             g.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
-        // A tattoo sits on one side, so that stays in view.
-        let angle = if matches!(self.tried, Some(((7, ..), _))) { 0.75 * (self.ui.time * 0.9).sin() } else { self.ui.time * 0.5 };
         let mid = room::TABLE + (v.foot() + v.height) * 0.5;
         let far = 1.75 * ((v.foot() + v.height) / 0.62).max(0.8);
         let view = View { eye: vec3(0.0, mid + 0.22, far), at: vec3(0.0, mid + 0.01, 0.0), fov: 0.42, aspect: 0.82, shift: [0.0; 2] };
-        g.scene.vase(&g.gl, &view, &mut g.wish, v, &Look::DONE, turn(vec3(0.0, room::TABLE, 0.0), angle), [1.0; 2], 0.0);
+        g.scene.vase(&g.gl, &view, &mut g.wish, v, &Look::DONE, turn(vec3(0.0, room::TABLE, 0.0), self.card_angle), [1.0; 2], 0.0);
         c.smooth(&g.gl);
     }
 
@@ -3309,6 +3346,30 @@ const STORY: [&str; order::STORIES + 4 * order::SEASONAL] = ["s0", "s1", "s2", "
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A swipe over the big picture of the wish turns its vase, and nothing else.
+    #[test]
+    fn a_swipe_turns_the_vase_in_the_picture() {
+        let mut a = App::new("en", "", 1);
+        let r = rect(0.0, 300.0, 380.0, 400.0);
+        let step = |a: &mut App, kind, x: f32, y: f32| {
+            a.ui.touch(kind, 0, x, y);
+            a.ui.begin(1.0 / 60.0);
+            a.turn_by_itself(1.0 / 60.0);
+            let back = a.ui.aside();
+            (a.turn_card(r), back)
+        };
+        step(&mut a, Touch::Down, 300.0, 500.0);
+        let from = a.card_angle;
+        for i in 1..=20 { assert_eq!(step(&mut a, Touch::Move, 300.0 - 10.0 * i as f32, 500.0), (false, false)); }
+        assert!((a.card_angle - from + 2.2).abs() < 1e-3, "{}", a.card_angle - from);
+        assert!(step(&mut a, Touch::Up, 100.0, 500.0).0);
+        // It glides on the same way.
+        let end = a.card_angle;
+        a.ui.begin(1.0 / 60.0);
+        a.turn_by_itself(1.0 / 60.0);
+        assert!(a.card_spin < -1.0 && a.card_angle < end);
+    }
 
     #[test]
     fn nothing_is_bought_without_a_yes() {
